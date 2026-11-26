@@ -598,6 +598,12 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual(ranges[2]["min"], "62")
         self.assertEqual(ranges[2]["max"], "127")
 
+    def test_duration_text_to_beats_handles_units_and_raw_numbers(self):
+        self.assertEqual(MODULE.duration_text_to_beats("2 bar(s)"), 8.0)
+        self.assertEqual(MODULE.duration_text_to_beats("3 beat(s)"), 3.0)
+        self.assertEqual(MODULE.duration_text_to_beats("1.5"), 1.5)
+        self.assertEqual(MODULE.duration_text_to_beats("2 unknown"), 2.0)
+
     def test_grid_split_count_matches_expected(self):
         model = self.load_model("test01.adv")
 

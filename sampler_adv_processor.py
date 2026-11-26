@@ -2261,6 +2261,9 @@ def duration_text_to_beats(text):
     if "beat" in text:
         return parse_number_from_text(text, 1.0)
 
+    # fallback: raw number = beats
+    return parse_number_from_text(text, 1.0)
+
 
 def midi_key_to_note_label(midi_key):
     note_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -2476,9 +2479,6 @@ def build_midi_test_events(plan, tempo_bpm=100.0, selector_cc=1, ticks_per_quart
         events.append((hold_ticks, bytes([0x80, note_value, 0])))
         current_delta = midi_seconds_to_ticks(event.get("tail_seconds", 0.10), tempo_bpm=tempo_bpm, ticks_per_quarter=ticks_per_quarter)
     return events
-
-    # fallback: raw number = beats
-    return parse_number_from_text(text, 1.0)
 
 
 def get_zone_sample_rate(zone, default=44100):
