@@ -51,6 +51,9 @@ except Exception:
 
 APP_TITLE = "Sampler ADV Processor V1.6.0"
 WAVEFORM_REFRESH_DEBOUNCE_MS = 300
+WAVEFORM_MIN_VIEW_SAMPLES = 32        # deepest zoom: this many samples across the waveform
+WAVEFORM_SAMPLE_DOT_MIN_SPACING = 6   # px between samples from which each sample gets a dot
+WAVEFORM_PAN_FRACTION = 0.2           # Shift+wheel moves the view by this fraction of its length
 MIDI_TEST_LOOP_MARGIN_SECONDS = 0.05
 TEMPLATE_LIBRARY_DIR = Path(__file__).resolve().parent / "templates"
 DEFAULT_ADV_SCAFFOLD_PATH = Path(__file__).resolve().parent / "test01.adv"
@@ -143,6 +146,10 @@ ONSET_EMERGE_DB = 30.0           # the start is where the sound rises above peak
                                  # (30 dB measured best on the validated presets: lower values reach
                                  # into the previous note's tail, higher ones cut slow attacks)
 ONSET_FLOOR_MARGIN_DB = 6.0      # ...but never closer than this to the noise floor before the attack
+
+# Detune-only refinement: fallback on a single spectral partial when there is no clear period.
+# 25 dB measured on the validated presets: takes of the same note agree, noisy hits are rejected.
+SPECTRAL_PARTIAL_MIN_PROMINENCE_DB = 25.0
 
 RELEASE_THRESHOLD_UNIT_LINEAR = "linear"
 RELEASE_THRESHOLD_UNIT_DB_RE_PEAK = "dB re peak"
@@ -901,6 +908,25 @@ def set_manual_value_by_path(root, path, value):
     if node is None:
         raise KeyError("Missing Manual node at path: " + path)
     node.set("Value", str(value))
+    sync_legacy_automation_default(find_node_by_path(root, path), value)
+
+
+def sync_legacy_automation_default(holder, value):
+    """
+    Live 9 presets store each parameter twice: <Manual> and the single initial event of
+    <ArrangerAutomation><Events>. Live loads those files from the event, so a Manual change
+    alone is ignored. Keep that event in sync (only when it is the lone default event).
+    """
+    if holder is None:
+        return False
+    events = holder.find("ArrangerAutomation/Events")
+    if events is None:
+        return False
+    items = list(events)
+    if len(items) != 1 or "Value" not in items[0].attrib:
+        return False
+    items[0].set("Value", str(value))
+    return True
 
 
 def ensure_child(parent, tag):
@@ -2351,6 +2377,85 @@ def grid_step_and_duration_samples(sample_rate, bpm, every_number, every_unit, e
     return step_samples, duration_samples
 
 
+def interval_pattern_from_text(text):
+    """
+    Parse an interval field into a looping list of semitone steps.
+
+    "7" -> [7] (plain interval, same as before); "7 5", "+7 +5" or "7,5" -> [7, 5],
+    e.g. for notes sampled as C2 G2 C3 G3... Steps are at least 1 semitone.
+    """
+    values = re.findall(r"[-+]?\d*\.?\d+", str(text if text is not None else ""))
+    steps = []
+    for value in values:
+        try:
+            steps.append(max(1, int(round(float(value)))))
+        except ValueError:
+            continue
+    return steps or [1]
+
+
+def interval_pattern_note(first_note, pattern, step_index):
+    """Note reached after `step_index` steps of the looping `pattern`, starting at first_note."""
+    cycles, remainder = divmod(max(0, int(step_index)), len(pattern))
+    return int(first_note) + cycles * sum(pattern) + sum(pattern[:remainder])
+
+
+def interval_pattern_label(pattern):
+    return " ".join("+{}".format(step) for step in pattern)
+
+
+def waveform_display_points(samples, plot_width):
+    """
+    What to draw for `samples` across `plot_width` pixels.
+
+    Returns ("columns", [(x, min, max), ...]) when there are more samples than pixels (one
+    vertical min/max line per pixel), or ("samples", [(x, value), ...]) when zoomed in far
+    enough that each sample gets its own x position (drawn as a line through the samples).
+    """
+    values = np.asarray(samples, dtype=np.float64)
+    plot_width = max(1, int(plot_width))
+    count = len(values)
+    if count == 0:
+        return "columns", []
+    if count <= plot_width:
+        span = max(1, count - 1)
+        return "samples", [(i * plot_width / float(span), float(v)) for i, v in enumerate(values)]
+    bins = np.linspace(0, count, plot_width + 1, dtype=np.int64)
+    columns = []
+    for x in range(plot_width):
+        start = int(bins[x])
+        end = max(start + 1, int(bins[x + 1]))
+        chunk = values[start:end]
+        if len(chunk):
+            columns.append((x, float(np.min(chunk)), float(np.max(chunk))))
+    return "columns", columns
+
+
+def zoomed_view(view_start, view_end, full_length, anchor_fraction, zoom_factor, min_length=WAVEFORM_MIN_VIEW_SAMPLES):
+    """New (start, end) after zooming by zoom_factor around anchor_fraction (0..1) of the current view."""
+    full_length = max(1, int(full_length))
+    current_length = max(1, int(view_end) - int(view_start))
+    min_length = min(full_length, max(2, int(min_length)))
+    new_length = max(min_length, min(full_length, int(round(current_length * float(zoom_factor)))))
+    anchor = view_start + float(anchor_fraction) * current_length
+    new_start = int(round(anchor - float(anchor_fraction) * new_length))
+    return clamped_view(new_start, new_length, full_length)
+
+
+def panned_view(view_start, view_end, full_length, direction, fraction=WAVEFORM_PAN_FRACTION):
+    """New (start, end) after moving the view by `fraction` of its length (direction -1 = left, +1 = right)."""
+    length = max(1, int(view_end) - int(view_start))
+    step = max(1, int(round(length * float(fraction))))
+    return clamped_view(int(view_start) + (step if direction > 0 else -step), length, full_length)
+
+
+def clamped_view(start, length, full_length):
+    full_length = max(1, int(full_length))
+    length = max(1, min(int(length), full_length))
+    start = max(0, min(int(start), full_length - length))
+    return start, start + length
+
+
 def midi_key_to_note_label(midi_key):
     note_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
     midi_key = clamp_int(midi_key, MIDI_NOTE_MIN, MIDI_NOTE_MAX)
@@ -3228,6 +3333,140 @@ class AudioAnalysis:
             max_hz=max_hz,
             mode=harmonic_correction,
         )
+
+    @staticmethod
+    def refine_pitch_near_hz(samples, sample_rate, expected_hz, max_cents=50.0, min_confidence=0.3, max_multiple=4):
+        """
+        Fine pitch estimate trusting an expected pitch (e.g. the zone's current RootKey).
+
+        Only periods within +/- max_cents of the expected one are considered, so the result
+        can never jump to another note. The period is measured at its first `max_multiple`
+        multiples in the autocorrelation (better precision for high notes) and the median
+        is kept. Returns (freq_hz, confidence) or (None, confidence) when the sound has no
+        clear periodicity near the expected pitch.
+        """
+        samples = AudioAnalysis.select_pitch_window(samples, sample_rate)
+        expected_hz = float(expected_hz)
+        if expected_hz <= 0 or len(samples) < max(2048, sample_rate // 20):
+            return None, 0.0
+
+        values = np.asarray(samples, dtype=np.float64)
+        values = values - np.mean(values)
+        peak = float(np.max(np.abs(values)))
+        if peak <= 1e-8:
+            return None, 0.0
+        values = (values / peak) * np.hanning(len(values))
+
+        corr = signal.correlate(values, values, mode="full", method="fft")
+        corr = corr[len(corr) // 2:]
+        if corr[0] <= 0:
+            return None, 0.0
+        corr = corr / corr[0]
+
+        period = float(sample_rate) / expected_hz
+        ratio = 2.0 ** (abs(float(max_cents)) / 1200.0)
+        periods = []
+        confidences = []
+        for multiple in range(1, int(max_multiple) + 1):
+            lo = max(1, int(math.floor(period * multiple / ratio)))
+            hi = min(len(corr) - 2, int(math.ceil(period * multiple * ratio)))
+            if hi <= lo or hi >= len(corr) // 2:
+                break
+            index = int(np.argmax(corr[lo:hi + 1])) + lo
+            value = float(corr[index])
+            if value <= 0 or index <= lo or index >= hi:
+                # No peak inside the allowed range: at the first multiple this means the
+                # periodicity is further than max_cents from the expected pitch.
+                if multiple == 1:
+                    return None, max(0.0, value)
+                break
+            lag = float(index)
+            alpha, beta, gamma = corr[index - 1], corr[index], corr[index + 1]
+            denom = alpha - (2.0 * beta) + gamma
+            if abs(float(denom)) > 1e-12:
+                lag += max(-1.0, min(1.0, 0.5 * float(alpha - gamma) / float(denom)))
+            periods.append(lag / multiple)
+            confidences.append(value)
+
+        if not periods:
+            return None, 0.0
+        confidence = confidences[0]
+        if confidence < min_confidence:
+            return None, confidence
+        freq_hz = float(sample_rate) / float(np.median(periods))
+        cents = 1200.0 * math.log2(freq_hz / expected_hz)
+        if abs(cents) > abs(float(max_cents)) + 1e-6:
+            return None, confidence
+        return freq_hz, confidence
+
+    @staticmethod
+    def refine_detune_around_root(samples, sample_rate, root_key, diapason_hz=440.0):
+        """
+        Detune (cents) of a zone whose RootKey is trusted.
+
+        Searches within +/- 50 ct of the RootKey; if nothing clear is found there, tries one
+        octave up and down (a sample recorded an octave away still gets its fine tuning).
+        Returns (cents, freq_hz, confidence), with cents None when no clear pitch was found.
+        """
+        root_hz = float(diapason_hz) * (2.0 ** ((int(root_key) - 69) / 12.0))
+        best_confidence = 0.0
+        for octave_factor in (1.0, 2.0, 0.5):
+            expected_hz = root_hz * octave_factor
+            freq_hz, confidence = AudioAnalysis.refine_pitch_near_hz(samples, sample_rate, expected_hz)
+            best_confidence = max(best_confidence, confidence)
+            if freq_hz is not None:
+                return 1200.0 * math.log2(freq_hz / expected_hz), freq_hz, confidence, "autocorrelation"
+
+        # No clear periodicity (inharmonic sounds: metal, bells...): the heard note may be a single
+        # partial. Take the most prominent spectral peak near the RootKey or its octaves.
+        best = None
+        for octave_factor in (1.0, 2.0, 0.5, 4.0):
+            expected_hz = root_hz * octave_factor
+            freq_hz, prominence_db = AudioAnalysis.spectral_partial_near_hz(samples, sample_rate, expected_hz)
+            if freq_hz is not None and (best is None or prominence_db > best[2]):
+                best = (1200.0 * math.log2(freq_hz / expected_hz), freq_hz, prominence_db)
+        if best is not None and best[2] >= SPECTRAL_PARTIAL_MIN_PROMINENCE_DB:
+            return best[0], best[1], best[2], "spectral partial"
+        return None, None, best_confidence, None
+
+    @staticmethod
+    def spectral_partial_near_hz(samples, sample_rate, expected_hz, max_cents=50.0):
+        """
+        Strongest spectral peak within +/- max_cents of expected_hz.
+
+        Returns (freq_hz, prominence_db): prominence is the peak level above the median
+        spectrum level over +/- 2 semitones, used as the confidence. (None, 0.0) when the
+        maximum sits on the edge of the range (no real peak inside it).
+        """
+        x = np.asarray(AudioAnalysis.select_pitch_window(samples, sample_rate), dtype=np.float64)
+        expected_hz = float(expected_hz)
+        if len(x) < 2048 or expected_hz <= 0:
+            return None, 0.0
+        x = (x - np.mean(x)) * np.hanning(len(x))
+        n_fft = 1 << int(math.ceil(math.log2(len(x) * 4)))
+        magnitudes = np.abs(np.fft.rfft(x, n_fft))
+        freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sample_rate))
+        ratio = 2.0 ** (abs(float(max_cents)) / 1200.0)
+        lo, hi = (int(v) for v in np.searchsorted(freqs, [expected_hz / ratio, expected_hz * ratio]))
+        if hi - lo < 3 or hi >= len(magnitudes) - 1:
+            return None, 0.0
+        k = int(np.argmax(magnitudes[lo:hi])) + lo
+        if k <= lo or k >= hi - 1:
+            return None, 0.0
+        # A stronger peak just outside the range (up to twice max_cents) belongs to another
+        # note: what we found is only its skirt or a sidelobe.
+        olo, ohi = (int(v) for v in np.searchsorted(freqs, [expected_hz / (ratio * ratio), expected_hz * ratio * ratio]))
+        if float(np.max(magnitudes[olo:ohi])) > float(magnitudes[k]):
+            return None, 0.0
+        a, b, c = (math.log(float(magnitudes[i]) + 1e-12) for i in (k - 1, k, k + 1))
+        denom = a - (2.0 * b) + c
+        offset = 0.5 * (a - c) / denom if abs(denom) > 1e-12 else 0.0
+        freq_hz = float(freqs[k]) + max(-1.0, min(1.0, offset)) * float(freqs[1] - freqs[0])
+        wide = 2.0 ** (2.0 / 12.0)
+        wlo, whi = (int(v) for v in np.searchsorted(freqs, [expected_hz / wide, expected_hz * wide]))
+        neighborhood = float(np.median(magnitudes[wlo:whi])) if whi > wlo else 1e-12
+        prominence_db = 20.0 * math.log10(float(magnitudes[k]) / max(neighborhood, 1e-12))
+        return freq_hz, prominence_db
 
     @staticmethod
     def spectral_harmonic_score(values, sample_rate, freq_hz, harmonic_count=8):
@@ -4568,6 +4807,42 @@ class SamplerProcessors:
             zone = model.get_zone(i)
             audio = audio_cache.get_zone_audio(model, zone)
             window_start, window_stop = AudioAnalysis.pitch_window_bounds(len(audio.samples), audio.sample_rate, params)
+
+            if detect_detune and not detect_root:
+                # The RootKey is trusted: only look for the fine pitch around it.
+                current_root = clamp_int(parse_number_from_text(get_value(zone, "RootKey", "60"), 60), 0, 127)
+                cents, freq_hz, confidence, method = AudioAnalysis.refine_detune_around_root(
+                    audio.samples[window_start:window_stop],
+                    audio.sample_rate,
+                    current_root,
+                    diapason_hz=diapason_hz,
+                )
+                if cents is None:
+                    log(
+                        "Pitch detection: kept detune for {}: no clear pitch within 50 ct of RootKey {} (confidence {:.2f}).\n".format(
+                            SamplerProcessors.zone_label(zone, i),
+                            current_root,
+                            confidence,
+                        )
+                    )
+                    continue
+                detune_value = clamp_int(round(cents), -50, 50)
+                if get_value(zone, "Detune", "") != str(detune_value):
+                    set_value(zone, "Detune", detune_value)
+                    updated += 1
+                    log(
+                        "Pitch detection: {} -> {:.2f} Hz around RootKey {}, Detune={:+d} ct ({})\n".format(
+                            SamplerProcessors.zone_label(zone, i),
+                            freq_hz,
+                            current_root,
+                            detune_value,
+                            "spectral partial, {:.0f} dB above its surroundings".format(confidence)
+                            if method == "spectral partial"
+                            else "autocorrelation, confidence {:.2f}".format(confidence),
+                        )
+                    )
+                continue
+
             freq_hz = AudioAnalysis.detect_pitch_hz(
                 audio.samples[window_start:window_stop],
                 audio.sample_rate,
@@ -4586,28 +4861,11 @@ class SamplerProcessors:
                     zone_changed = True
 
             if detect_detune:
-                if detect_root:
-                    detune_cents = detected_cents
-                else:
-                    current_root = clamp_int(parse_number_from_text(get_value(zone, "RootKey", "60"), 60), 0, 127)
-                    midi_existing, _ignored_root, _ignored_cents = AudioAnalysis.frequency_to_midi_parts(freq_hz, diapason_hz=diapason_hz)
-                    semitone_delta = midi_existing - current_root
-                    octave_delta = int(round(semitone_delta / 12.0))
-                    detune_cents = (semitone_delta - (octave_delta * 12.0)) * 100.0
-                    if detune_cents < -50.0 or detune_cents > 50.0:
-                        log(
-                            "Pitch detection: skipped detune for {} because detected pitch class is too far from current RootKey {}.\n".format(
-                                SamplerProcessors.zone_label(zone, i),
-                                current_root,
-                            )
-                        )
-                        detune_cents = None
-
-                if detune_cents is not None:
-                    detune_value = clamp_int(round(detune_cents), -50, 50)
-                    if get_value(zone, "Detune", "") != str(detune_value):
-                        set_value(zone, "Detune", detune_value)
-                        zone_changed = True
+                # RootKey and Detune both detected (detune-only is handled above, around the RootKey).
+                detune_value = clamp_int(round(detected_cents), -50, 50)
+                if get_value(zone, "Detune", "") != str(detune_value):
+                    set_value(zone, "Detune", detune_value)
+                    zone_changed = True
 
             if zone_changed:
                 updated += 1
@@ -4651,6 +4909,7 @@ class SamplerProcessors:
                     "{}_write_mode".format(write_prefix),
                     "{}_write_crossfade".format(write_prefix),
                     "{}_write_search".format(write_prefix),
+                    "{}_refine_existing".format(write_prefix),
                 )
                 has_write_flags = any(key in params for key in write_keys)
                 if not has_write_flags and not params.get(flag_key, False):
@@ -4660,13 +4919,14 @@ class SamplerProcessors:
                 write_mode = bool(params.get("{}_write_mode".format(write_prefix), True))
                 write_crossfade = bool(params.get("{}_write_crossfade".format(write_prefix), True))
                 write_search = bool(params.get("{}_write_search".format(write_prefix), (not has_write_flags and params.get(flag_key, False))))
+                refine_existing = bool(params.get("{}_refine_existing".format(write_prefix), False))
                 write_start_result = write_start or write_search
                 write_end_result = write_end or write_search
-                if not (write_start or write_end or write_mode or write_crossfade or write_search):
+                if not (write_start or write_end or write_mode or write_crossfade or write_search or refine_existing):
                     log("Loop detection: no {} loop fields are selected for writing.\n".format(loop_label))
                     continue
 
-                if write_mode and not (write_start or write_end or write_crossfade or write_search):
+                if write_mode and not (write_start or write_end or write_crossfade or write_search or refine_existing):
                     mode_label = str(params.get("param_{}_loop_mode".format(prefix), "loop")).strip()
                     mode_value = loop_mode_value_from_label(prefix, mode_label)
                     before_mode = loop_vals.get("mode", "")
@@ -4698,6 +4958,19 @@ class SamplerProcessors:
                 current_start_rel = current_loop_start - audio.zone_start
                 current_end_rel = current_loop_end - audio.zone_start
                 current_loop_is_default = current_end_rel <= current_start_rel + 1
+                if refine_existing:
+                    if current_loop_is_default:
+                        if not (write_start or write_end):
+                            # Nothing to refine and no target asked for: leave this zone alone.
+                            log("Loop detection: {} has no {} loop to refine, left unchanged.\n".format(SamplerProcessors.zone_label(zone, i), loop_label))
+                            continue
+                    else:
+                        # Keep the current points as targets and only let the search range move them.
+                        write_start = False
+                        write_end = False
+                        write_search = True
+                        write_start_result = True
+                        write_end_result = True
                 release_loop_uses_absolute_start = False
 
                 if prefix == "release":
@@ -4981,6 +5254,84 @@ class SamplerProcessors:
         return roots, root_to_indices
 
     @staticmethod
+    def unique_note_centers(roots):
+        """
+        Give each zone its own note, as close as possible to its root.
+
+        `roots` must be sorted. Equal roots get consecutive notes (the later zone moves up),
+        and following zones are pushed up when needed; near 127 everything is pushed back down.
+        With more than 128 zones some notes are necessarily shared.
+        """
+        centers = []
+        for root in roots:
+            centers.append(root if not centers else max(root, centers[-1] + 1))
+        upper = MIDI_NOTE_MAX
+        for idx in range(len(centers) - 1, -1, -1):
+            centers[idx] = min(centers[idx], upper)
+            upper = max(MIDI_NOTE_MIN, centers[idx] - 1)
+        return [max(MIDI_NOTE_MIN, min(MIDI_NOTE_MAX, c)) for c in centers]
+
+    @staticmethod
+    def key_ranges_from_centers(centers):
+        """KeyRange dicts split at the midpoints between consecutive distinct centers (0..127 overall)."""
+        unique = sorted(set(centers))
+        ranges = {}
+        for idx, center in enumerate(unique):
+            mn = 0 if idx == 0 else int((unique[idx - 1] + center) // 2) + 1
+            mx = 127 if idx == len(unique) - 1 else int((center + unique[idx + 1]) // 2)
+            ranges[center] = {"min": str(mn), "max": str(mx), "xfade_min": str(mn), "xfade_max": str(mx)}
+        return ranges
+
+    @staticmethod
+    def spread_around_root_one_sample_per_note(model, log_func=None):
+        """
+        Around RootKey, but no key plays two zones of the same velocity/chain layer.
+
+        Zones are grouped by VelocityRange + SelectorRange so velocity and chain layers still
+        share notes. Inside a layer, zones on the same RootKey split that key area (in zone
+        order); if there is no room, the following zones are pushed to the next keys.
+        """
+        def log(text):
+            if log_func:
+                log_func(text)
+
+        layers = {}
+        for i in range(model.zone_count()):
+            zone = model.get_zone(i)
+            raw = zone.get("RootKey") if isinstance(zone, dict) else get_value(zone, "RootKey", None)
+            try:
+                root = clamp_int(int(float(raw)), MIDI_NOTE_MIN, MIDI_NOTE_MAX)
+            except Exception:
+                continue
+            velocity = model.read_range(zone, "VelocityRange")
+            selector = model.read_range(zone, "SelectorRange")
+            layer = (velocity["min"], velocity["max"], selector["min"], selector["max"])
+            layers.setdefault(layer, []).append((root, i))
+
+        if not layers:
+            log("Spread around root (one sample per note): no usable RootKey values found.\n")
+            return 0
+
+        count = 0
+        moved = 0
+        for layer, items in layers.items():
+            items.sort()
+            roots = [root for root, _i in items]
+            centers = SamplerProcessors.unique_note_centers(roots)
+            if len(items) > (MIDI_NOTE_MAX - MIDI_NOTE_MIN + 1):
+                log("Spread around root (one sample per note): {} zones in one layer, more than 128 keys; some keys are shared.\n".format(len(items)))
+            ranges = SamplerProcessors.key_ranges_from_centers(centers)
+            for (root, i), center in zip(items, centers):
+                model.write_range(model.get_zone(i), "KeyRange", ranges[center])
+                count += 1
+                if center != root:
+                    moved += 1
+                    log("Spread around root (one sample per note): zone {} RootKey {} placed on key {}.\n".format(i, root, center))
+
+        log("Spread around root (one sample per note): updated KeyRange on {} zones in {} layer(s), {} placed off their RootKey.\n".format(count, len(layers), moved))
+        return count
+
+    @staticmethod
     def spread_around_root(model, log_func=None):
         def log(text):
             if log_func:
@@ -5105,12 +5456,12 @@ class SamplerProcessors:
             return 0
 
         first_note = clamp_int(parse_number_from_text(first_note, 0), 0, 127)
-        interval = max(1, int(round(parse_number_from_text(interval, 1))))
+        pattern = interval_pattern_from_text(interval)
         repeat_count = max(1, int(round(parse_number_from_text(repeat_count, 1))))
         centers = []
         for idx in range(zone_count):
             group_index = idx // repeat_count
-            center = clamp_int(first_note + (group_index * interval), MIDI_NOTE_MIN, MIDI_NOTE_MAX)
+            center = clamp_int(interval_pattern_note(first_note, pattern, group_index), MIDI_NOTE_MIN, MIDI_NOTE_MAX)
             centers.append(center)
 
         unique_centers = []
@@ -5149,7 +5500,7 @@ class SamplerProcessors:
             model.write_range(model.get_zone(idx), "KeyRange", vals)
             count += 1
 
-        log("First note + interval: updated KeyRange on {} zones from {} every {} semitone(s), repeating each note {} time(s).\n".format(count, first_note, interval, repeat_count))
+        log("First note + interval: updated KeyRange on {} zones from {} with steps {}, repeating each note {} time(s).\n".format(count, first_note, interval_pattern_label(pattern), repeat_count))
         return count
 
     @staticmethod
@@ -5264,6 +5615,8 @@ class SamplerProcessors:
                 log_func=log_func,
             )
         if mode in ("around root key", "around rootkey", "around root"):
+            if bool(params.get("param_key_spread_one_sample_per_note", False)):
+                return SamplerProcessors.spread_around_root_one_sample_per_note(model, log_func=log_func)
             return SamplerProcessors.spread_around_root(model, log_func=log_func)
         if mode in ("spread evenly", "even"):
             return SamplerProcessors.spread_evenly(
@@ -5433,12 +5786,12 @@ class SamplerProcessors:
             return 0
 
         first_note = clamp_int(parse_number_from_text(first_note, 0), 0, 127)
-        interval = max(1, int(round(parse_number_from_text(interval, 1))))
+        pattern = interval_pattern_from_text(interval)
         repeat_count = max(1, int(round(parse_number_from_text(repeat_count, 1))))
         updated = 0
         for idx in range(zone_count):
             group_index = idx // repeat_count
-            root = clamp_int(first_note + (group_index * interval), MIDI_NOTE_MIN, MIDI_NOTE_MAX)
+            root = clamp_int(interval_pattern_note(first_note, pattern, group_index), MIDI_NOTE_MIN, MIDI_NOTE_MAX)
             zone = model.get_zone(idx)
             current = zone.get("RootKey", "") if isinstance(zone, dict) else get_value(zone, "RootKey", "")
             if current == str(root):
@@ -6802,6 +7155,7 @@ class SamplerProcessors:
             "loop_write_mode",
             "loop_write_crossfade",
             "loop_write_search",
+            "loop_refine_existing",
         )
         release_loop_write_keys = (
             "release_loop_write_start",
@@ -6809,6 +7163,7 @@ class SamplerProcessors:
             "release_loop_write_mode",
             "release_loop_write_crossfade",
             "release_loop_write_search",
+            "release_loop_refine_existing",
         )
         loop_detection_enabled = (
             any(bool(processing_update.get(key, False)) for key in loop_write_keys)
@@ -7122,8 +7477,11 @@ class SamplerAdvGui:
         self.waveform_canvas.bind("<Button-5>", self.on_waveform_mousewheel)
         self.waveform_canvas.bind("<Button-3>", self.on_waveform_right_click)
         self.waveform_canvas.bind("<Shift-Button-3>", self.on_waveform_shift_right_click)
+        self.waveform_canvas.bind("<Double-Button-1>", self.on_waveform_double_click)
         add_tooltip(
             self.waveform_canvas,
+            "Mouse wheel zooms around the pointer (down to single samples); Shift+wheel moves left/right; "
+            "double-click shows the whole zone again. "
             "While a detection or gate split preview is shown: right-click removes the nearest split marker; "
             "Shift+right-click adds a new split marker at the click position."
         )
@@ -8259,6 +8617,8 @@ class SamplerAdvGui:
             tooltip="How far the sustain-loop search is allowed to move away from the target percentages while optimizing the seam."
         )
         subrow += 1
+        self._checkbox_row(loop_options, subrow, "Refine existing points", "loop_refine_existing", tooltip="Keep each zone's current sustain loop start and end as the targets and only move them within the search range (the Start and Stop targets are ignored). Zones without a loop are left unchanged, unless Start or Stop is checked too.")
+        subrow += 1
         self._checked_choice_row(loop_options, subrow, "Type", "loop_write_mode", "param_sustain_loop_mode", list(SUSTAIN_MODE_VALUES.keys()), "loop", tooltip="Mode written to the sustain section when detection finds a usable result.")
         subrow += 1
         self._checkbox_row(loop_options, subrow, "Detect loop detunes", "loop_detune_detection", tooltip="Estimate sustain-loop detune from the looped audio itself and write the sustain loop Detune field.")
@@ -8357,6 +8717,8 @@ class SamplerAdvGui:
             tooltip="How far the release-loop search is allowed to move away from the target percentage while optimizing the seam."
         )
         subrow += 1
+        self._checkbox_row(release_loop_options, subrow, "Refine existing points", "release_loop_refine_existing", tooltip="Keep each zone's current release loop start and end as the targets and only move them within the search range. Zones without a release loop are left unchanged, unless Start or Stop is checked too.")
+        subrow += 1
         self._checked_choice_row(release_loop_options, subrow, "Type", "release_loop_write_mode", "param_release_loop_mode", list(RELEASE_MODE_VALUES.keys()), "loop", tooltip="Mode written to the release section when detection finds a usable result.")
         subrow += 1
         self._checkbox_row(release_loop_options, subrow, "Detect release loop detunes", "release_loop_detune_detection", tooltip="Estimate release-loop detune from the looped audio itself and write the release loop Detune field.")
@@ -8450,7 +8812,7 @@ class SamplerAdvGui:
         self._param_row(root_interval_options, 0, "First note", "param_key_spread_first_note", "0", tooltip="Starting MIDI note for generated RootKey values.")
         self.key_spread_first_note_label_var = tk.StringVar(value=midi_key_to_note_label(0))
         ttk.Label(root_interval_options, textvariable=self.key_spread_first_note_label_var).grid(row=0, column=2, sticky="w", padx=(0, 4), pady=3)
-        self._param_row(root_interval_options, 1, "Interval", "param_key_spread_interval", "1", tooltip="Distance in semitones between generated RootKey values.")
+        self._param_row(root_interval_options, 1, "Interval", "param_key_spread_interval", "1", tooltip="Distance in semitones between generated RootKey values. Several values make a looping pattern: '7 5' from C2 gives C2 G2 C3 G3 C4...")
         self._param_row(root_interval_options, 2, "n times", "param_key_spread_repeat_count", "1", tooltip="Repeat each generated RootKey this many consecutive zones before moving by the interval.")
         try:
             self.global_vars["param_key_spread_first_note"].trace_add("write", lambda *_args: self.update_key_spread_first_note_label())
@@ -8487,11 +8849,27 @@ class SamplerAdvGui:
         spread_evenly_row.columnconfigure(1, weight=1)
         self._param_row(spread_evenly_row, 0, "Min key", "param_key_range_min", "0", tooltip="Lowest key used by even and full key range modes.")
         self._param_row(spread_evenly_row, 1, "Max key", "param_key_range_max", "127", tooltip="Highest key used by even and full key range modes.")
+        around_root_row = ttk.Frame(spread_root_options)
+        around_root_row.grid(row=1, column=0, columnspan=3, sticky="ew", padx=0, pady=0)
+        around_root_row.columnconfigure(1, weight=1)
+        self._bool_param_row(
+            around_root_row,
+            0,
+            "One sample per note",
+            "param_key_spread_one_sample_per_note",
+            False,
+            tooltip="Around RootKey without overlaps: each key plays only one zone per velocity/chain layer. Zones on the same RootKey split that key area; if there is no room, the following zones are pushed to the next keys.",
+        )
         self._register_visibility_rule(spread_root_var, spread_root_options)
         self._register_visibility_rule(
             key_range_method_var,
             spread_evenly_row,
             predicate=lambda value: bool(spread_root_var.get()) and str(value).strip().lower() in ("even", "full"),
+        )
+        self._register_visibility_rule(
+            key_range_method_var,
+            around_root_row,
+            predicate=lambda value: bool(spread_root_var.get()) and str(value).strip().lower() == "around rootkey",
         )
         mrow += 1
 
@@ -9675,12 +10053,14 @@ class SamplerAdvGui:
             or bool(var_value(self.processing_update, "loop_write_end", False))
             or bool(var_value(self.processing_update, "loop_write_crossfade", False))
             or bool(var_value(self.processing_update, "loop_write_search", False))
+            or bool(var_value(self.processing_update, "loop_refine_existing", False))
         )
         release_position_preview = (
             bool(var_value(self.processing_update, "release_loop_write_start", False))
             or bool(var_value(self.processing_update, "release_loop_write_end", False))
             or bool(var_value(self.processing_update, "release_loop_write_crossfade", False))
             or bool(var_value(self.processing_update, "release_loop_write_search", False))
+            or bool(var_value(self.processing_update, "release_loop_refine_existing", False))
         )
         return {
             "split_detection": split_enabled and split_mode == "detection",
@@ -9939,6 +10319,7 @@ class SamplerAdvGui:
         write_end=True,
         write_crossfade=True,
         write_search=True,
+        refine_existing=False,
     ):
         start_number = self.global_vars.get("param_{}_loop_start_pct".format(prefix), tk.StringVar(value="25")).get()
         start_unit = self.global_vars.get("param_{}_loop_start_unit".format(prefix), tk.StringVar(value="%")).get()
@@ -9969,6 +10350,11 @@ class SamplerAdvGui:
                 current_start = None
                 current_end = None
         current_loop_is_default = current_start is not None and current_end is not None and current_end <= current_start + 1
+        if refine_existing and current_start is not None and not current_loop_is_default:
+            # Same as processing: current points are the targets, only the search range moves them.
+            write_start = False
+            write_end = False
+            write_search = True
         release_loop_uses_absolute_start = False
         if prefix == "release":
             release_loop_uses_absolute_start = True
@@ -10201,7 +10587,15 @@ class SamplerAdvGui:
                 if bool(self.processing_update.get("pitch_detection_root", tk.BooleanVar(value=False)).get()) and root_method == "detect pitch":
                     annotations[idx]["items"].append((midi_key_to_note_label(detected_root), pitch_color))
                 if bool(self.processing_update.get("pitch_detection_detune", tk.BooleanVar(value=False)).get()) and detune_method == "detect pitch":
-                    annotations[idx]["items"].append(("({:+.0f})".format(detected_cents), detune_color))
+                    root_detected_too = bool(self.processing_update.get("pitch_detection_root", tk.BooleanVar(value=False)).get()) and root_method == "detect pitch"
+                    if root_detected_too:
+                        annotations[idx]["items"].append(("({:+.0f})".format(detected_cents), detune_color))
+                    else:
+                        # Same as processing: fine pitch around the zone's current RootKey.
+                        current_root = clamp_int(parse_number_from_text(self.zone_vars.get("root_key", tk.StringVar(value="60")).get(), 60), 0, 127)
+                        cents, _refined_hz, _confidence, _method = AudioAnalysis.refine_detune_around_root(slice_samples[window_start:window_stop], sample_rate, current_root, diapason_hz=diapason_hz)
+                        label = "(?)" if cents is None else "({:+.0f})".format(cents)
+                        annotations[idx]["items"].append((label, detune_color))
 
         if bool(self.processing_update.get("velocity_range_mapping", tk.BooleanVar(value=False)).get()) or bool(self.processing_update.get("multiple_notes_case", tk.BooleanVar(value=False)).get()):
             mode = str(self.global_vars.get("param_velocity_range_method", self.global_vars.get("param_multiple_notes_mode", tk.StringVar(value="layer"))).get()).strip().lower()
@@ -10588,21 +10982,23 @@ class SamplerAdvGui:
         if peak <= 1e-9:
             canvas.create_line(left, center_y, right, center_y, fill="#7fd1ff")
         else:
-            bins = np.linspace(0, len(display_samples), plot_width + 1, dtype=np.int64)
             amp_scale = (plot_height * 0.46) / peak
-            for x in range(plot_width):
-                start = int(bins[x])
-                end = int(bins[x + 1])
-                if end <= start:
-                    end = min(len(display_samples), start + 1)
-                chunk = display_samples[start:end]
-                if len(chunk) == 0:
-                    continue
-                mn = float(np.min(chunk))
-                mx = float(np.max(chunk))
-                y1 = center_y - (mx * amp_scale)
-                y2 = center_y - (mn * amp_scale)
-                canvas.create_line(left + x, y1, left + x, y2, fill="#7fd1ff")
+            kind, points = waveform_display_points(display_samples, plot_width)
+            if kind == "columns":
+                for x, mn, mx in points:
+                    canvas.create_line(left + x, center_y - (mx * amp_scale), left + x, center_y - (mn * amp_scale), fill="#7fd1ff")
+            else:
+                # Zoomed in to individual samples: a line through them, plus a dot per sample when they are far apart.
+                coords = []
+                for x, value in points:
+                    coords.extend((left + x, center_y - (value * amp_scale)))
+                if len(coords) >= 4:
+                    canvas.create_line(*coords, fill="#7fd1ff")
+                spacing = plot_width / float(max(1, len(points) - 1))
+                if spacing >= WAVEFORM_SAMPLE_DOT_MIN_SPACING:
+                    for x, value in points:
+                        px, py = left + x, center_y - (value * amp_scale)
+                        canvas.create_oval(px - 2, py - 2, px + 2, py + 2, fill="#7fd1ff", outline="")
 
         predicted_sustain_loops = []
         predicted_release_loops = []
@@ -10610,10 +11006,12 @@ class SamplerAdvGui:
         sustain_write_end = bool(self.processing_update.get("loop_write_end", tk.BooleanVar(value=False)).get())
         sustain_write_crossfade = bool(self.processing_update.get("loop_write_crossfade", tk.BooleanVar(value=False)).get())
         sustain_write_search = bool(self.processing_update.get("loop_write_search", tk.BooleanVar(value=False)).get())
+        sustain_refine_existing = bool(self.processing_update.get("loop_refine_existing", tk.BooleanVar(value=False)).get())
         release_write_start = bool(self.processing_update.get("release_loop_write_start", tk.BooleanVar(value=False)).get())
         release_write_end = bool(self.processing_update.get("release_loop_write_end", tk.BooleanVar(value=False)).get())
         release_write_crossfade = bool(self.processing_update.get("release_loop_write_crossfade", tk.BooleanVar(value=False)).get())
         release_write_search = bool(self.processing_update.get("release_loop_write_search", tk.BooleanVar(value=False)).get())
+        release_refine_existing = bool(self.processing_update.get("release_loop_refine_existing", tk.BooleanVar(value=False)).get())
         use_predicted_slice_loops = (
             overlay_flags["split_detection"]
             or overlay_flags["split_gate"]
@@ -10653,6 +11051,7 @@ class SamplerAdvGui:
                             bool(sustain_write_end),
                             bool(sustain_write_crossfade),
                             bool(sustain_write_search),
+                            bool(sustain_refine_existing),
                             existing_loop_key,
                         ),
                         lambda slice_samples=slice_samples, existing_loop_info=existing_loop_info: self.predict_loop_preview_for_slice(
@@ -10664,6 +11063,7 @@ class SamplerAdvGui:
                             write_end=sustain_write_end,
                             write_crossfade=sustain_write_crossfade,
                             write_search=sustain_write_search,
+                            refine_existing=sustain_refine_existing,
                         ),
                     )
                     if loop_info is not None:
@@ -10696,6 +11096,7 @@ class SamplerAdvGui:
                             bool(sustain_write_end),
                             bool(sustain_write_crossfade),
                             bool(sustain_write_search),
+                            bool(sustain_refine_existing),
                             existing_loop_key,
                         ),
                         lambda existing_loop_info=existing_loop_info: self.predict_loop_preview_for_slice(
@@ -10707,6 +11108,7 @@ class SamplerAdvGui:
                             write_end=sustain_write_end,
                             write_crossfade=sustain_write_crossfade,
                             write_search=sustain_write_search,
+                            refine_existing=sustain_refine_existing,
                         ),
                     )
                     if loop_info is not None:
@@ -10750,6 +11152,7 @@ class SamplerAdvGui:
                             bool(release_write_end),
                             bool(release_write_crossfade),
                             bool(release_write_search),
+                            bool(release_refine_existing),
                             existing_loop_key,
                         ),
                         lambda slice_samples=slice_samples, sustain_loop_info=sustain_loop_info, existing_loop_info=existing_loop_info: self.predict_loop_preview_for_slice(
@@ -10762,6 +11165,7 @@ class SamplerAdvGui:
                             write_end=release_write_end,
                             write_crossfade=release_write_crossfade,
                             write_search=release_write_search,
+                            refine_existing=release_refine_existing,
                         ),
                     )
                     if loop_info is not None:
@@ -10799,6 +11203,7 @@ class SamplerAdvGui:
                             bool(release_write_end),
                             bool(release_write_crossfade),
                             bool(release_write_search),
+                            bool(release_refine_existing),
                             existing_loop_key,
                         ),
                         lambda sustain_loop_info=sustain_loop_info, existing_loop_info=existing_loop_info: self.predict_loop_preview_for_slice(
@@ -10811,6 +11216,7 @@ class SamplerAdvGui:
                             write_end=release_write_end,
                             write_crossfade=release_write_crossfade,
                             write_search=release_write_search,
+                            refine_existing=release_refine_existing,
                         ),
                     )
                     if loop_info is not None:
@@ -10982,7 +11388,8 @@ class SamplerAdvGui:
         if overlay_flags["release_crossfade"]:
             info_parts.append("xfade: R")
         if view_start != zone_audio.zone_start or view_end != zone_audio.zone_end:
-            info_parts.append("view: {}-{}".format(view_start, view_end))
+            view_length = view_end - view_start
+            info_parts.append("view: {}-{} ({} samples, {:.1f} ms)".format(view_start, view_end, view_length, 1000.0 * view_length / float(max(1, zone_audio.sample_rate))))
         if info_parts:
             canvas.create_text(
                 right - 2,
@@ -11044,34 +11451,27 @@ class SamplerAdvGui:
             return "break"
 
         view_start, view_end = self.ensure_waveform_view_state(zone_audio)
-        current_length = max(1, view_end - view_start)
         full_length = max(1, len(zone_audio.audio))
-        zone_length = max(1, zone_audio.zone_end - zone_audio.zone_start)
-        min_length = min(full_length, max(64, int(round(zone_length * 0.02))))
-        zoom_factor = 0.8 if delta > 0 else 1.25
-        new_length = int(round(current_length * zoom_factor))
-        new_length = max(min_length, min(full_length, new_length))
-
-        canvas_width = max(1, int(self.waveform_canvas.winfo_width() or 1))
-        left = 8
-        right = max(left + 1, canvas_width - 8)
-        usable_width = max(1, right - left)
-        pointer_x = max(left, min(int(getattr(event, "x", left)), right))
-        fraction = (pointer_x - left) / float(usable_width)
-        anchor_sample = view_start + (fraction * current_length)
-        new_start = int(round(anchor_sample - (fraction * new_length)))
-        new_end = new_start + new_length
-        if new_start < 0:
-            new_end -= new_start
-            new_start = 0
-        if new_end > full_length:
-            new_start -= (new_end - full_length)
-            new_end = full_length
-        new_start = max(0, new_start)
-        new_end = max(new_start + 1, min(full_length, new_end))
+        shift_held = bool(int(getattr(event, "state", 0) or 0) & 0x0001)
+        if shift_held:
+            # Shift+wheel pans: wheel up moves left, wheel down moves right.
+            new_start, new_end = panned_view(view_start, view_end, full_length, -1 if delta > 0 else 1)
+        else:
+            canvas_width = max(1, int(self.waveform_canvas.winfo_width() or 1))
+            left = 8
+            right = max(left + 1, canvas_width - 8)
+            usable_width = max(1, right - left)
+            pointer_x = max(left, min(int(getattr(event, "x", left)), right))
+            fraction = (pointer_x - left) / float(usable_width)
+            new_start, new_end = zoomed_view(view_start, view_end, full_length, fraction, 0.8 if delta > 0 else 1.25)
 
         self.waveform_view_state["start"] = new_start
         self.waveform_view_state["end"] = new_end
+        self.schedule_waveform_refresh()
+        return "break"
+
+    def on_waveform_double_click(self, _event=None):
+        self.reset_waveform_view()
         self.schedule_waveform_refresh()
         return "break"
 

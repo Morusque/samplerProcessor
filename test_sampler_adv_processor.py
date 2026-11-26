@@ -598,6 +598,37 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual(ranges[2]["min"], "62")
         self.assertEqual(ranges[2]["max"], "127")
 
+    def test_waveform_display_points_switches_to_samples_when_zoomed_in(self):
+        np = MODULE.np
+        kind, columns = MODULE.waveform_display_points(np.sin(np.arange(10000) / 10.0), 500)
+        self.assertEqual(kind, "columns")
+        self.assertEqual(len(columns), 500)
+        self.assertTrue(all(mn <= mx for _x, mn, mx in columns))
+
+        kind, points = MODULE.waveform_display_points(np.array([0.0, 0.5, -0.5, 0.25]), 300)
+        self.assertEqual(kind, "samples")
+        self.assertEqual([x for x, _v in points], [0.0, 100.0, 200.0, 300.0])
+        self.assertEqual([v for _x, v in points], [0.0, 0.5, -0.5, 0.25])
+
+    def test_zoomed_view_goes_down_to_min_samples_and_stays_in_bounds(self):
+        start, end = 0, 1_000_000
+        for _ in range(200):
+            start, end = MODULE.zoomed_view(start, end, 1_000_000, 0.5, 0.8)
+        self.assertEqual(end - start, MODULE.WAVEFORM_MIN_VIEW_SAMPLES)
+        self.assertAlmostEqual((start + end) / 2.0, 500_000, delta=MODULE.WAVEFORM_MIN_VIEW_SAMPLES)
+
+        # Zooming in at the far left keeps the left edge in place.
+        start, end = MODULE.zoomed_view(0, 1000, 1_000_000, 0.0, 0.5)
+        self.assertEqual((start, end), (0, 500))
+        # Zooming out past the file length shows the whole file.
+        self.assertEqual(MODULE.zoomed_view(100, 900, 1000, 0.5, 10.0), (0, 1000))
+
+    def test_panned_view_moves_by_a_fraction_and_clamps(self):
+        self.assertEqual(MODULE.panned_view(1000, 2000, 10000, +1), (1200, 2200))
+        self.assertEqual(MODULE.panned_view(1000, 2000, 10000, -1), (800, 1800))
+        self.assertEqual(MODULE.panned_view(100, 1100, 10000, -1), (0, 1000))
+        self.assertEqual(MODULE.panned_view(8900, 9900, 10000, +1), (9000, 10000))
+
     def test_duration_text_to_beats_handles_units_and_raw_numbers(self):
         self.assertEqual(MODULE.duration_text_to_beats("2 bar(s)"), 8.0)
         self.assertEqual(MODULE.duration_text_to_beats("3 beat(s)"), 3.0)
@@ -653,6 +684,27 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual(MODULE.AudioAnalysis.snap_start_to_zero_crossing(values, 4, 1), 4)
         # No crossing at all: unchanged.
         self.assertEqual(MODULE.AudioAnalysis.snap_start_to_zero_crossing(MODULE.np.ones(8), 3, 10), 3)
+
+    def test_set_manual_value_also_updates_live9_default_automation_event(self):
+        model = self.load_model("test01.adv")
+        MODULE.ensure_manual_group_template(model.root, "AuxLfos.0/Slot/Value/SimplerAuxLfo")
+        holder = MODULE.find_node_by_path(model.multisampler, "AuxLfos.0/IsOn")
+        automation = MODULE.ET.SubElement(holder, "ArrangerAutomation")
+        events = MODULE.ET.SubElement(automation, "Events")
+        event = MODULE.ET.SubElement(events, "BoolEvent")
+        event.set("Time", "-63072000")
+        event.set("Value", "true")
+
+        MODULE.set_manual_value_by_path(model.multisampler, "AuxLfos.0/IsOn", "false")
+        self.assertEqual(MODULE.get_manual_value_by_path(model.multisampler, "AuxLfos.0/IsOn"), "false")
+        self.assertEqual(event.get("Value"), "false")
+
+        # Real automation (several events) is left alone.
+        second = MODULE.ET.SubElement(events, "BoolEvent")
+        second.set("Time", "4")
+        second.set("Value", "true")
+        MODULE.set_manual_value_by_path(model.multisampler, "AuxLfos.0/IsOn", "true")
+        self.assertEqual((event.get("Value"), second.get("Value")), ("false", "true"))
 
     def test_grid_split_count_matches_expected(self):
         model = self.load_model("test01.adv")
@@ -1362,6 +1414,91 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual([model.get_zone(i)["RootKey"] for i in range(model.zone_count())], ["48", "55"])
         self.assertEqual([model.read_range(model.get_zone(i), "KeyRange") for i in range(model.zone_count())], before_ranges)
 
+    @staticmethod
+    def full_range_model(zone_count):
+        full = {"min": "0", "max": "127", "xfade_min": "0", "xfade_max": "127"}
+        velocity = {"min": "1", "max": "127", "xfade_min": "1", "xfade_max": "127"}
+        return FakeRangeModel([(dict(full), dict(velocity), dict(full)) for _ in range(zone_count)])
+
+    def test_interval_pattern_parsing_and_notes(self):
+        self.assertEqual(MODULE.interval_pattern_from_text("7"), [7])
+        self.assertEqual(MODULE.interval_pattern_from_text("+7 +5"), [7, 5])
+        self.assertEqual(MODULE.interval_pattern_from_text("7,5"), [7, 5])
+        self.assertEqual(MODULE.interval_pattern_from_text(""), [1])
+        self.assertEqual(MODULE.interval_pattern_from_text("0"), [1])
+        notes = [MODULE.interval_pattern_note(36, [7, 5], i) for i in range(6)]
+        self.assertEqual(notes, [36, 43, 48, 55, 60, 67])  # C2 G2 C3 G3 C4 G4
+
+    def test_generate_root_keys_interval_follows_pattern(self):
+        model = self.full_range_model(6)
+        MODULE.SamplerProcessors.run_enabled_processors(
+            model,
+            None,
+            {"param_root_key_method": "generate interval", "param_key_spread_first_note": "36", "param_key_spread_interval": "+7 +5", "param_key_spread_repeat_count": "1"},
+            {"pitch_detection_root": True},
+        )
+        self.assertEqual([model.get_zone(i)["RootKey"] for i in range(6)], ["36", "43", "48", "55", "60", "67"])
+
+    def test_generate_root_keys_interval_pattern_with_repeat_count(self):
+        model = self.full_range_model(4)
+        MODULE.SamplerProcessors.generate_root_keys_interval(model, first_note=36, interval="7 5", repeat_count=2)
+        self.assertEqual([model.get_zone(i)["RootKey"] for i in range(4)], ["36", "36", "43", "43"])
+
+    def test_spread_first_note_interval_follows_pattern(self):
+        model = self.full_range_model(3)
+        MODULE.SamplerProcessors.spread_first_note_interval(model, first_note=36, interval="7 5")
+        ranges = [model.read_range(model.get_zone(i), "KeyRange") for i in range(3)]
+        # Centers 36, 43, 48: boundaries at the midpoints.
+        self.assertEqual([(r["min"], r["max"]) for r in ranges], [("0", "39"), ("40", "45"), ("46", "127")])
+
+    def range_model_with_roots(self, roots, velocity_ranges=None):
+        model = self.full_range_model(len(roots))
+        for i, root in enumerate(roots):
+            model.get_zone(i)["RootKey"] = str(root)
+            if velocity_ranges:
+                lo, hi = velocity_ranges[i]
+                model.get_zone(i)["VelocityRange"] = {"min": str(lo), "max": str(hi), "xfade_min": str(lo), "xfade_max": str(hi)}
+        return model
+
+    def key_ranges(self, model):
+        return [(model.read_range(model.get_zone(i), "KeyRange")["min"], model.read_range(model.get_zone(i), "KeyRange")["max"]) for i in range(model.zone_count())]
+
+    def test_one_sample_per_note_splits_shared_root(self):
+        model = self.range_model_with_roots([60, 60, 64])
+        MODULE.SamplerProcessors.spread_around_root_one_sample_per_note(model)
+        self.assertEqual(self.key_ranges(model), [("0", "60"), ("61", "62"), ("63", "127")])
+
+    def test_one_sample_per_note_pushes_following_zones(self):
+        # 60, 60, 61: the second 60 takes 61, so the 61 zone is pushed to 62.
+        model = self.range_model_with_roots([60, 60, 61])
+        MODULE.SamplerProcessors.spread_around_root_one_sample_per_note(model)
+        self.assertEqual(self.key_ranges(model), [("0", "60"), ("61", "61"), ("62", "127")])
+
+    def test_one_sample_per_note_keeps_velocity_layers_on_the_same_note(self):
+        model = self.range_model_with_roots([60, 60, 64, 64], velocity_ranges=[(1, 63), (64, 127), (1, 63), (64, 127)])
+        MODULE.SamplerProcessors.spread_around_root_one_sample_per_note(model)
+        self.assertEqual(self.key_ranges(model), [("0", "62"), ("0", "62"), ("63", "127"), ("63", "127")])
+
+    def test_one_sample_per_note_pushes_down_at_top_of_keyboard(self):
+        model = self.range_model_with_roots([127, 127, 127])
+        MODULE.SamplerProcessors.spread_around_root_one_sample_per_note(model)
+        self.assertEqual(self.key_ranges(model), [("0", "125"), ("126", "126"), ("127", "127")])
+
+    def test_around_root_key_uses_one_sample_per_note_only_when_enabled(self):
+        calls = []
+        processors = MODULE.SamplerProcessors
+        original_plain = processors.__dict__["spread_around_root"]
+        original_unique = processors.__dict__["spread_around_root_one_sample_per_note"]
+        processors.spread_around_root = staticmethod(lambda model, log_func=None: calls.append("plain") or 0)
+        processors.spread_around_root_one_sample_per_note = staticmethod(lambda model, log_func=None: calls.append("unique") or 0)
+        try:
+            processors.spread_key_zones(None, {"param_key_spread_mode": "around RootKey"})
+            processors.spread_key_zones(None, {"param_key_spread_mode": "around RootKey", "param_key_spread_one_sample_per_note": True})
+        finally:
+            processors.spread_around_root = original_plain
+            processors.spread_around_root_one_sample_per_note = original_unique
+        self.assertEqual(calls, ["plain", "unique"])
+
     def test_migrate_mapping_method_flags_maps_legacy_template_keys(self):
         global_vars = {
             "param_root_key_method": FakeVar("detect pitch"),
@@ -1590,68 +1727,43 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual(float(captured["samples"][-1]), 749.0)
         self.assertEqual(MODULE.get_value(zone, "RootKey", ""), "69")
 
-    def test_detect_zone_pitch_detune_only_accepts_octave_equivalent_pitch(self):
-        zone = MODULE.ET.Element("MultiSamplePart")
-        for tag, value in (
-            ("Name", "octave-detune"),
-            ("RootKey", "60"),
-            ("Detune", "0"),
-            ("SampleStart", "0"),
-            ("SampleEnd", "1000"),
-        ):
-            MODULE.ET.SubElement(zone, tag).set("Value", str(value))
-        audio = SimpleNamespace(samples=MODULE.np.ones(1000, dtype=MODULE.np.float32), sample_rate=1000)
+    def test_detect_zone_pitch_detune_only_keeps_rootkey_and_accepts_octave_equivalent_pitch(self):
+        sr = 48000
 
-        class PitchModel:
-            def zone_count(self_nonlocal):
-                return 1
+        def run(sounding_midi, cents):
+            zone = MODULE.ET.Element("MultiSamplePart")
+            for tag, value in (("Name", "octave-detune"), ("RootKey", "60"), ("Detune", "0"), ("SampleStart", "0"), ("SampleEnd", str(sr))):
+                MODULE.ET.SubElement(zone, tag).set("Value", str(value))
+            freq = 440.0 * 2.0 ** ((sounding_midi - 69) / 12.0) * 2.0 ** (cents / 1200.0)
+            audio = SimpleNamespace(samples=self.harmonic_tone(freq, sr=sr), sample_rate=sr)
 
-            def get_zone(self_nonlocal, index):
-                if index != 0:
-                    raise IndexError(index)
-                return zone
+            class PitchModel:
+                def zone_count(self_nonlocal):
+                    return 1
 
-        class PitchAudioCache:
-            def get_zone_audio(self_nonlocal, _model, _zone):
-                return audio
+                def get_zone(self_nonlocal, index):
+                    return zone
 
-        original = MODULE.AudioAnalysis.detect_pitch_hz
-        MODULE.AudioAnalysis.detect_pitch_hz = lambda *_args, **_kwargs: MODULE.AudioAnalysis.midi_key_to_frequency(72, diapason_hz=440.0)
-        try:
-            count = MODULE.SamplerProcessors.detect_zone_pitch(
+            class PitchAudioCache:
+                def get_zone_audio(self_nonlocal, _model, _zone):
+                    return audio
+
+            MODULE.SamplerProcessors.detect_zone_pitch(
                 PitchModel(),
-                {
-                    "pitch_detection_root": False,
-                    "pitch_detection_detune": True,
-                    "param_diapason_hz": "440",
-                },
+                {"pitch_detection_root": False, "pitch_detection_detune": True, "param_diapason_hz": "440"},
                 PitchAudioCache(),
             )
-        finally:
-            MODULE.AudioAnalysis.detect_pitch_hz = original
+            return MODULE.get_value(zone, "RootKey", ""), int(MODULE.get_value(zone, "Detune", "0"))
 
-        self.assertEqual(count, 0)
-        self.assertEqual(MODULE.get_value(zone, "RootKey", ""), "60")
-        self.assertEqual(MODULE.get_value(zone, "Detune", ""), "0")
+        for sounding_midi in (60, 72, 48):  # on the RootKey, an octave above, an octave below
+            with self.subTest(sounding_midi=sounding_midi):
+                root, detune = run(sounding_midi, 17.0)
+                self.assertEqual(root, "60")
+                self.assertAlmostEqual(detune, 17, delta=2)
 
-        shifted_hz = MODULE.AudioAnalysis.midi_key_to_frequency(72, diapason_hz=440.0) * (2.0 ** (17.0 / 1200.0))
-        MODULE.AudioAnalysis.detect_pitch_hz = lambda *_args, **_kwargs: shifted_hz
-        try:
-            count = MODULE.SamplerProcessors.detect_zone_pitch(
-                PitchModel(),
-                {
-                    "pitch_detection_root": False,
-                    "pitch_detection_detune": True,
-                    "param_diapason_hz": "440",
-                },
-                PitchAudioCache(),
-            )
-        finally:
-            MODULE.AudioAnalysis.detect_pitch_hz = original
-
-        self.assertEqual(count, 1)
-        self.assertEqual(MODULE.get_value(zone, "RootKey", ""), "60")
-        self.assertEqual(MODULE.get_value(zone, "Detune", ""), "17")
+        # A different note entirely: RootKey and Detune are left alone.
+        root, detune = run(64, 0.0)
+        self.assertEqual((root, detune), ("60", 0))
 
     def test_detect_pitch_hz_corrects_subharmonic_on_flute_zone(self):
         adv_path = Path(__file__).with_name("testPresets01 Project") / "adv presets" / "acoustic wood recorder flute 01.adv"
@@ -2155,6 +2267,65 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual(options["release_threshold_db_re_peak"], 60.0)
         self.assertEqual(options["noise_floor_margin_db"], MODULE.RELEASE_NOISE_FLOOR_MARGIN_DB)
 
+    @staticmethod
+    def harmonic_tone(freq_hz, sr=48000, seconds=1.0, weights=(1.0, 0.5, 0.3)):
+        np = MODULE.np
+        t = np.arange(int(sr * seconds), dtype=np.float64) / sr
+        return sum(w * np.sin(2.0 * np.pi * freq_hz * (k + 1) * t) for k, w in enumerate(weights))
+
+    def test_refine_pitch_near_hz_finds_small_detune_around_expected_note(self):
+        sr = 48000
+        expected = 440.0
+        for cents in (-37.0, -8.0, 0.0, 12.0, 41.0):
+            with self.subTest(cents=cents):
+                tone = self.harmonic_tone(expected * 2.0 ** (cents / 1200.0), sr=sr)
+                freq, confidence = MODULE.AudioAnalysis.refine_pitch_near_hz(tone, sr, expected)
+                self.assertIsNotNone(freq)
+                self.assertGreater(confidence, 0.5)
+                self.assertAlmostEqual(1200.0 * MODULE.math.log2(freq / expected), cents, delta=1.5)
+
+    def test_refine_pitch_near_hz_ignores_strong_upper_harmonic(self):
+        # Weak fundamental, strong 3rd harmonic (octave + fifth): the guided search must
+        # stay on the expected note.
+        sr = 48000
+        tone = self.harmonic_tone(220.0 * 2.0 ** (15.0 / 1200.0), sr=sr, weights=(0.15, 0.2, 1.0, 0.1))
+        freq, _confidence = MODULE.AudioAnalysis.refine_pitch_near_hz(tone, sr, 220.0)
+        self.assertIsNotNone(freq)
+        self.assertAlmostEqual(1200.0 * MODULE.math.log2(freq / 220.0), 15.0, delta=2.0)
+
+    def test_refine_pitch_near_hz_rejects_pitch_outside_range(self):
+        sr = 48000
+        tone = self.harmonic_tone(440.0 * 2.0 ** (300.0 / 1200.0), sr=sr)  # 3 semitones above
+        freq, _confidence = MODULE.AudioAnalysis.refine_pitch_near_hz(tone, sr, 440.0)
+        self.assertIsNone(freq)
+
+    def test_refine_detune_around_root_uses_spectral_partial_for_inharmonic_sound(self):
+        np = MODULE.np
+        sr = 48000
+        t = np.arange(sr, dtype=np.float64) / sr
+        base = 440.0 * 2.0 ** (-27.0 / 1200.0)  # heard partial, 27 ct flat of A4 (RootKey 69)
+        # Bell-like: non-integer partial ratios of similar strength, so there is no clear period.
+        tone = sum(w * np.sin(2.0 * np.pi * base * r * t) for r, w in ((1.0, 1.0), (1.41, 0.9), (2.31, 0.9), (3.73, 0.8), (0.53, 0.7)))
+        tone = tone * np.exp(-t / 0.6)
+
+        cents, _freq, confidence, method = MODULE.AudioAnalysis.refine_detune_around_root(tone, sr, 69)
+        self.assertEqual(method, "spectral partial")
+        self.assertAlmostEqual(cents, -27.0, delta=2.0)
+        self.assertGreaterEqual(confidence, MODULE.SPECTRAL_PARTIAL_MIN_PROMINENCE_DB)
+
+    def test_refine_detune_around_root_rejects_noise(self):
+        noise = MODULE.np.random.default_rng(5).normal(0.0, 0.3, 48000)
+        cents, _freq, _confidence, method = MODULE.AudioAnalysis.refine_detune_around_root(noise, 48000, 69)
+        self.assertIsNone(cents)
+        self.assertIsNone(method)
+
+    def test_refine_pitch_near_hz_rejects_noise(self):
+        sr = 48000
+        noise = MODULE.np.random.default_rng(3).normal(0.0, 0.3, sr)
+        freq, confidence = MODULE.AudioAnalysis.refine_pitch_near_hz(noise, sr, 440.0)
+        self.assertIsNone(freq)
+        self.assertLess(confidence, 0.3)
+
     def test_estimate_loop_detune_info_uses_loop_length_for_short_loops(self):
         sr = 48000
         duration = 1.0
@@ -2422,6 +2593,62 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual(sustain["mode"], MODULE.SUSTAIN_MODE_VALUES["loop"])
         self.assertEqual(release["mode"], MODULE.RELEASE_MODE_VALUES["loop"])
         self.assertGreater(int(sustain["end"]), int(sustain["start"]))
+
+    def refine_existing_loop_params(self):
+        return {
+            "loop_write_start": False,
+            "loop_write_end": False,
+            "loop_write_mode": False,
+            "loop_write_crossfade": False,
+            "loop_write_search": False,
+            "loop_refine_existing": True,
+            "param_sustain_loop_start_pct": "20",
+            "param_sustain_loop_end_pct": "80",
+            "param_sustain_loop_search_number": "5",
+            "param_sustain_loop_search_unit": "ms",
+        }
+
+    def test_detect_zone_loops_refine_existing_points_stays_near_current_loop(self):
+        sr = 48000
+        t = MODULE.np.arange(sr * 2, dtype=MODULE.np.float64) / sr
+        samples = (0.4 * MODULE.np.sin(2.0 * MODULE.np.pi * 220.0 * t)).astype(MODULE.np.float32)
+        model = FakeLoopModel(samples)
+        zone = model.get_zone(0)
+        vals = model.read_loop(zone, "SustainLoop")
+        vals.update({"start": "30000", "end": "70000"})
+        model.write_loop(zone, "SustainLoop", vals)
+
+        MODULE.SamplerProcessors.detect_zone_loops(model, self.refine_existing_loop_params(), FakeLoopAudioCache(model))
+
+        sustain = model.read_loop(zone, "SustainLoop")
+        tolerance = int(0.005 * sr) + 64  # search range + zero-crossing snap
+        self.assertLessEqual(abs(int(sustain["start"]) - 30000), tolerance)
+        self.assertLessEqual(abs(int(sustain["end"]) - 70000), tolerance)
+        # 220 Hz: a clean seam spans a whole number of periods.
+        period = sr / 220.0
+        cycles = (int(sustain["end"]) - int(sustain["start"])) / period
+        self.assertAlmostEqual(cycles, round(cycles), delta=0.05)
+
+    def test_detect_zone_loops_refine_existing_points_leaves_zone_without_loop(self):
+        sr = 48000
+        t = MODULE.np.arange(sr * 2, dtype=MODULE.np.float64) / sr
+        samples = (0.4 * MODULE.np.sin(2.0 * MODULE.np.pi * 220.0 * t)).astype(MODULE.np.float32)
+        model = FakeLoopModel(samples)  # default loop 0..1 = no loop yet
+        logs = []
+
+        count = MODULE.SamplerProcessors.detect_zone_loops(model, self.refine_existing_loop_params(), FakeLoopAudioCache(model), log_func=logs.append)
+
+        sustain = model.read_loop(model.get_zone(0), "SustainLoop")
+        self.assertEqual(count, 0)
+        self.assertTrue(any("no sustain loop to refine" in line for line in logs))
+        self.assertEqual((sustain["start"], sustain["end"]), ("0", "1"))
+
+        # With Start and Stop also checked, zones without a loop get one from the targets.
+        params = self.refine_existing_loop_params()
+        params.update({"loop_write_start": True, "loop_write_end": True, "loop_write_search": True})
+        MODULE.SamplerProcessors.detect_zone_loops(model, params, FakeLoopAudioCache(model))
+        sustain = model.read_loop(model.get_zone(0), "SustainLoop")
+        self.assertLessEqual(abs(int(sustain["start"]) - int(0.2 * len(samples))), int(0.005 * sr) + 64)
 
     def test_detect_zone_loops_respects_loop_mode_labels(self):
         sr = 48000
