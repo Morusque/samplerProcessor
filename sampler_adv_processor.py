@@ -128,6 +128,63 @@ DEFAULT_REFINE_SHIFT_START_TEMPO = "120"
 DEFAULT_REFINE_SHIFT_STOP_NUMBER = "0"
 DEFAULT_REFINE_SHIFT_STOP_UNIT = "ms"
 DEFAULT_REFINE_SHIFT_STOP_TEMPO = "120"
+REFINE_ZERO_CROSSING_SEARCH_MS = 20.0
+
+
+def refine_zero_crossing_search_samples(sample_rate):
+    return max(1, int(round(float(sample_rate) * REFINE_ZERO_CROSSING_SEARCH_MS / 1000.0)))
+
+
+# Zone start (onset) detection used by start/end refinement.
+ONSET_ENVELOPE_WINDOW = 256      # samples (~5 ms at 48 kHz)
+ONSET_FINE_WINDOW = 32           # samples, final placement of the start
+ONSET_ATTACK_RATIO = 0.08        # "the sound is clearly there" level, relative to the short-envelope peak
+ONSET_EMERGE_DB = 30.0           # the start is where the sound rises above peak - this many dB
+                                 # (30 dB measured best on the validated presets: lower values reach
+                                 # into the previous note's tail, higher ones cut slow attacks)
+ONSET_FLOOR_MARGIN_DB = 6.0      # ...but never closer than this to the noise floor before the attack
+
+RELEASE_THRESHOLD_UNIT_LINEAR = "linear"
+RELEASE_THRESHOLD_UNIT_DB_RE_PEAK = "dB re peak"
+RELEASE_THRESHOLD_UNITS = [RELEASE_THRESHOLD_UNIT_LINEAR, RELEASE_THRESHOLD_UNIT_DB_RE_PEAK]
+RELEASE_NOISE_FLOOR_MARGIN_DB = 6.0
+
+
+def release_detection_options(get_value_func):
+    """
+    Build detect_activity_bounds() keyword arguments from the release settings.
+
+    get_value_func(key, default) returns the raw setting (a params dict's .get, or a GUI getter).
+    """
+    default_threshold = parse_number_from_text(DEFAULT_REFINE_RELEASE_THRESHOLD, 0.0005)
+    threshold = parse_number_from_text(get_value_func("param_release_threshold", DEFAULT_REFINE_RELEASE_THRESHOLD), default_threshold)
+    unit = str(get_value_func("param_release_threshold_unit", RELEASE_THRESHOLD_UNIT_LINEAR) or "").strip().lower()
+    next_activity_threshold = parse_number_from_text(
+        get_value_func("param_next_activity_threshold", DEFAULT_REFINE_NEXT_ACTIVITY_THRESHOLD),
+        parse_number_from_text(DEFAULT_REFINE_NEXT_ACTIVITY_THRESHOLD, 0.0003),
+    )
+    options = {
+        "release_threshold": threshold,
+        "next_activity_threshold": next_activity_threshold,
+        "release_threshold_db_re_peak": None,
+        "noise_floor_margin_db": None,
+    }
+    if unit == RELEASE_THRESHOLD_UNIT_DB_RE_PEAK.lower():
+        options["release_threshold"] = default_threshold
+        options["release_threshold_db_re_peak"] = abs(threshold)
+    if bool(get_value_func("param_release_noise_floor_guard", False)):
+        options["noise_floor_margin_db"] = RELEASE_NOISE_FLOOR_MARGIN_DB
+    return options
+
+
+def release_threshold_summary(options):
+    if options.get("release_threshold_db_re_peak") is not None:
+        text = "-{:g} dB re peak".format(options["release_threshold_db_re_peak"])
+    else:
+        text = "{:g}".format(options["release_threshold"])
+    if options.get("noise_floor_margin_db") is not None:
+        text += ", >= noise floor +{:g} dB".format(options["noise_floor_margin_db"])
+    return text
 
 DEFAULT_DETECTION_SPLIT_SENSITIVITY = "0.5"
 DEFAULT_DETECTION_SPLIT_MIN_DURATION = "1000"
@@ -2265,6 +2322,35 @@ def duration_text_to_beats(text):
     return parse_number_from_text(text, 1.0)
 
 
+def grid_step_and_duration_samples(sample_rate, bpm, every_number, every_unit, end_after_number, end_after_unit):
+    """
+    Return (step_samples, duration_samples) for grid splitting.
+
+    "End after" accepts beat(s), bar(s), or "%" (percent of the "Start every" spacing,
+    so 100% gives contiguous zones and 50% zones half as long as the spacing).
+    Raises ValueError for non-positive tempo, spacing, or duration.
+    """
+    if bpm <= 0:
+        raise ValueError("Grid tempo must be > 0.")
+    every_beats = duration_text_to_beats("{} {}".format(every_number, every_unit))
+    if every_beats <= 0:
+        raise ValueError("Grid spacing must be > 0.")
+    samples_per_beat = sample_rate * 60.0 / bpm
+    step_samples = max(1, int(round(every_beats * samples_per_beat)))
+
+    if "%" in str(end_after_unit):
+        end_after_pct = parse_number_from_text(end_after_number, 100.0)
+        if end_after_pct <= 0:
+            raise ValueError("Grid zone duration must be > 0.")
+        duration_samples = max(1, int(round(step_samples * end_after_pct / 100.0)))
+    else:
+        end_after_beats = duration_text_to_beats("{} {}".format(end_after_number, end_after_unit))
+        if end_after_beats <= 0:
+            raise ValueError("Grid zone duration must be > 0.")
+        duration_samples = max(1, int(round(end_after_beats * samples_per_beat)))
+    return step_samples, duration_samples
+
+
 def midi_key_to_note_label(midi_key):
     note_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
     midi_key = clamp_int(midi_key, MIDI_NOTE_MIN, MIDI_NOTE_MAX)
@@ -2903,13 +2989,93 @@ class AudioAnalysis:
         }
 
     @staticmethod
+    def centered_mean_abs(values, window):
+        """Centered moving mean of |values|, averaged over the real samples at the edges (no zero padding)."""
+        a = np.abs(np.asarray(values, dtype=np.float64))
+        n = len(a)
+        if n == 0:
+            return a
+        half = max(0, int(window) // 2)
+        cumulative = np.concatenate([[0.0], np.cumsum(a)])
+        idx = np.arange(n)
+        lo = np.clip(idx - half, 0, n)
+        hi = np.clip(idx + half + 1, 0, n)
+        return (cumulative[hi] - cumulative[lo]) / np.maximum(1, hi - lo)
+
+    @staticmethod
+    def detect_onset_start(abs_samples, search_end=None):
+        """
+        Find where a sound emerges from silence, for zone start refinement.
+
+        1. On a short envelope, find the first point reaching ONSET_ATTACK_RATIO of its peak.
+        2. Walk back to the last point at or under the emergence level: ONSET_EMERGE_DB below the
+           envelope peak, but at least ONSET_FLOOR_MARGIN_DB above the noise floor before the attack.
+        3. Return the first raw sample after that point that exceeds the emergence level.
+        Works the same whether the attack sits mid-slice or at the very first sample, and does not
+        wait for slow attacks (bowed, blown, swelling sounds) to get loud.
+        """
+        x = np.asarray(abs_samples, dtype=np.float64)
+        n = len(x)
+        if n == 0:
+            return 0
+        if search_end is not None:
+            # Look a little past the coarse attack point so the short envelope can reach its level.
+            limit = min(n, int(search_end) + ONSET_ENVELOPE_WINDOW * 8)
+        else:
+            limit = n
+        fast = AudioAnalysis.centered_mean_abs(x, ONSET_ENVELOPE_WINDOW)
+        fast_peak = float(np.max(fast))
+        if fast_peak <= 1e-9:
+            return 0
+        reaching = np.nonzero(fast[:limit] >= ONSET_ATTACK_RATIO * fast_peak)[0]
+        cross = int(reaching[0]) if len(reaching) else (int(search_end) if search_end is not None else 0)
+        cross = max(0, min(cross, n - 1))
+
+        floor = float(np.percentile(fast[:cross], 10)) if cross > ONSET_ENVELOPE_WINDOW else 0.0
+        level = max(
+            fast_peak * db_to_linear(-ONSET_EMERGE_DB),
+            floor * db_to_linear(ONSET_FLOOR_MARGIN_DB),
+            1e-7,
+        )
+        quiet_before = np.nonzero(fast[:cross] <= level)[0]
+        emerge = int(quiet_before[-1]) if len(quiet_before) else 0
+        # The centered envelope rises up to half a window before the sound itself: refine on a
+        # much shorter envelope (still smoothed, so single noise samples do not trigger it).
+        fine_end = min(n, cross + ONSET_ENVELOPE_WINDOW // 2 + 1)
+        fine = AudioAnalysis.centered_mean_abs(x[emerge:fine_end], ONSET_FINE_WINDOW)
+        above = np.nonzero(fine > level)[0]
+        return emerge + (int(above[0]) if len(above) else 0)
+
+    @staticmethod
+    def estimate_envelope_noise_floor(envelope, percentile=10.0):
+        """Noise floor estimate: a low percentile of the (smoothed) envelope after the attack."""
+        envelope = np.asarray(envelope, dtype=np.float64)
+        if len(envelope) == 0:
+            return 0.0
+        return float(np.percentile(envelope, float(percentile)))
+
+    @staticmethod
     def detect_activity_bounds(
         samples,
         release_threshold=0.02,
         tail_margin_samples=0,
         next_activity_threshold=None,
         quiet_hold_samples=None,
+        release_threshold_db_re_peak=None,
+        noise_floor_margin_db=None,
+        details=None,
     ):
+        """
+        Return (start, end) of the useful activity in `samples`.
+
+        release_threshold is linear (absolute). If release_threshold_db_re_peak is given,
+        it replaces it with a threshold that many dB below the slice peak, so loud and soft
+        hits are cut at the same relative decay point.
+        If noise_floor_margin_db is given, the release and next-activity thresholds are
+        raised to at least the estimated noise floor + that margin, so a noisy recording
+        cannot stay above the threshold forever (which would keep the whole slice).
+        `details`, if a dict, receives the effective thresholds and noise floor.
+        """
         samples = np.asarray(samples, dtype=np.float64)
         if len(samples) == 0:
             return 0, 0
@@ -2919,6 +3085,8 @@ class AudioAnalysis:
         if peak <= 1e-9:
             return 0, len(samples)
 
+        if release_threshold_db_re_peak is not None:
+            release_threshold = peak * db_to_linear(-abs(float(release_threshold_db_re_peak)))
         release_threshold = max(1e-6, float(release_threshold))
         attack_threshold = max(release_threshold, peak * 0.08)
         tail_margin_samples = max(0, int(tail_margin_samples))
@@ -2933,13 +3101,28 @@ class AudioAnalysis:
         if len(attack_indices) == 0:
             return 0, len(samples)
 
+        # `start` is where the smoothed envelope gets loud: the release search runs from there.
+        # The returned start is the onset, found separately so slow attacks are not cut.
         start = int(attack_indices[0])
+        onset_start = AudioAnalysis.detect_onset_start(abs_samples, search_end=start)
         quiet_hold_samples = int(
             quiet_hold_samples
             if quiet_hold_samples is not None
             else max(window * 2, min(2048, max(window, len(samples) // 64)))
         )
         quiet_hold_samples = max(16, min(quiet_hold_samples, max(16, len(samples) - start)))
+
+        noise_floor = None
+        if noise_floor_margin_db is not None:
+            noise_floor = AudioAnalysis.estimate_envelope_noise_floor(envelope[start:])
+            floor_guard = noise_floor * db_to_linear(abs(float(noise_floor_margin_db)))
+            release_threshold = max(release_threshold, floor_guard)
+            next_activity_threshold = max(next_activity_threshold, floor_guard)
+        if isinstance(details, dict):
+            details["peak"] = peak
+            details["release_threshold"] = release_threshold
+            details["next_activity_threshold"] = next_activity_threshold
+            details["noise_floor"] = noise_floor
 
         below_threshold = envelope < release_threshold
         quiet_start = None
@@ -2959,7 +3142,7 @@ class AudioAnalysis:
                 return 0, len(samples)
             end = int(release_indices[-1] + 1)
             end = max(start + 1, min(end, len(samples)))
-            return start, end
+            return onset_start, end
 
         next_activity_start = None
         activity_hold_samples = max(4, min(quiet_hold_samples // 4, 256))
@@ -2978,7 +3161,7 @@ class AudioAnalysis:
         if next_activity_start is not None:
             end = min(end, next_activity_start)
         end = max(start + 1, min(end, len(samples)))
-        return start, end
+        return onset_start, end
 
     @staticmethod
     def select_pitch_window(samples, sample_rate):
@@ -3321,6 +3504,47 @@ class AudioAnalysis:
         return max(0, min(loop_length, int(custom)))
 
     @staticmethod
+    def snap_start_to_zero_crossing(values, index, max_search_samples):
+        """
+        Move a zone start onto a zero crossing, unless it already sits on one.
+
+        Earlier crossings are preferred (search backward first) so the attack is not cut;
+        a forward search is the fallback. Of the two samples around a sign change, the one
+        closest to zero is returned. Returns the index unchanged if no crossing is found.
+        """
+        values = np.asarray(values, dtype=np.float64)
+        n = len(values)
+        if n == 0:
+            return int(index)
+        index = max(0, min(int(index), n - 1))
+
+        def crossing_offsets(segment):
+            # Offset c means a crossing between segment[c] and segment[c + 1].
+            negative = segment < 0.0
+            return np.nonzero((negative[1:] != negative[:-1]) | (segment[1:] == 0.0))[0]
+
+        def best_of_pair(i):
+            # Crossing between i - 1 and i: keep the sample closest to zero.
+            if i > 0 and abs(values[i - 1]) < abs(values[i]):
+                return i - 1
+            return i
+
+        if values[index] == 0.0 or (index > 0 and (values[index - 1] < 0.0) != (values[index] < 0.0)):
+            return index
+
+        radius = max(0, int(max_search_samples))
+        lo = max(0, index - radius)
+        backward = crossing_offsets(values[lo:index + 1])
+        if len(backward):
+            return best_of_pair(lo + int(backward[-1]) + 1)
+
+        hi = min(n - 1, index + radius)
+        forward = crossing_offsets(values[index:hi + 1])
+        if len(forward):
+            return best_of_pair(index + int(forward[0]) + 1)
+        return index
+
+    @staticmethod
     def nearest_zero_crossing(values, boundary_index, search_radius=12):
         values = np.asarray(values, dtype=np.float64)
         if len(values) < 2:
@@ -3660,7 +3884,7 @@ class AudioAnalysis:
         return best
 
     @staticmethod
-    def detect_release_region_start(samples, release_threshold=0.02, next_activity_threshold=None):
+    def detect_release_region_start(samples, release_threshold=0.02, next_activity_threshold=None, release_threshold_db_re_peak=None, noise_floor_margin_db=None):
         values = np.asarray(samples, dtype=np.float64)
         if len(values) < 64:
             return None
@@ -3673,6 +3897,8 @@ class AudioAnalysis:
             release_threshold=release_threshold,
             tail_margin_samples=0,
             next_activity_threshold=next_activity_threshold,
+            release_threshold_db_re_peak=release_threshold_db_re_peak,
+            noise_floor_margin_db=noise_floor_margin_db,
         )
         activity_end = max(0, min(int(activity_end), len(values) - 1))
         remaining = len(values) - activity_end
@@ -4053,28 +4279,14 @@ class SamplerProcessors:
 
         bpm = parse_number_from_text(params.get("param_grid_tempo", "100"), 100.0)
 
-        every_text = "{} {}".format(
+        step_samples, duration_samples = grid_step_and_duration_samples(
+            sample_rate,
+            bpm,
             params.get("param_grid_every_number", "1"),
-            params.get("param_grid_every_unit", "bar")
-        )
-        end_after_text = "{} {}".format(
+            params.get("param_grid_every_unit", "bar"),
             params.get("param_grid_end_after_number", "3"),
-            params.get("param_grid_end_after_unit", "beats")
+            params.get("param_grid_end_after_unit", "beats"),
         )
-
-        every_beats = duration_text_to_beats(every_text)
-        end_after_beats = duration_text_to_beats(end_after_text)
-
-        if bpm <= 0:
-            raise ValueError("Grid tempo must be > 0.")
-        if every_beats <= 0:
-            raise ValueError("Grid spacing must be > 0.")
-        if end_after_beats <= 0:
-            raise ValueError("Grid zone duration must be > 0.")
-
-        samples_per_beat = sample_rate * 60.0 / bpm
-        step_samples = max(1, int(round(every_beats * samples_per_beat)))
-        duration_samples = max(1, int(round(end_after_beats * samples_per_beat)))
 
         new_zones = []
         next_id = model.next_zone_id()
@@ -4181,10 +4393,7 @@ class SamplerProcessors:
             if log_func:
                 log_func(text)
 
-        release_threshold = parse_number_from_text(
-            params.get("param_release_threshold", DEFAULT_REFINE_RELEASE_THRESHOLD),
-            parse_number_from_text(DEFAULT_REFINE_RELEASE_THRESHOLD, 0.0005),
-        )
+        release_options = release_detection_options(params.get)
         updated = 0
 
         for i in range(model.zone_count()):
@@ -4203,15 +4412,12 @@ class SamplerProcessors:
                     zone_length,
                 ),
             )
-            next_activity_threshold = parse_number_from_text(
-                params.get("param_next_activity_threshold", DEFAULT_REFINE_NEXT_ACTIVITY_THRESHOLD),
-                release_threshold,
-            )
+            release_details = {}
             rel_start, rel_end = AudioAnalysis.detect_activity_bounds(
                 audio.samples,
-                release_threshold=release_threshold,
                 tail_margin_samples=release_tail_margin,
-                next_activity_threshold=next_activity_threshold,
+                details=release_details,
+                **release_options
             )
             start_shift = AudioAnalysis.parse_number_unit_samples(
                 params.get("param_shift_start_number", DEFAULT_REFINE_SHIFT_START_NUMBER),
@@ -4231,6 +4437,12 @@ class SamplerProcessors:
             new_start = audio.zone_start + rel_start + start_shift
             new_end = audio.zone_start + rel_end + stop_shift
             new_start = max(audio.zone_start, min(new_start, audio.zone_end - 1))
+            if bool(params.get("param_refine_start_zero_crossing", False)):
+                new_start = audio.zone_start + AudioAnalysis.snap_start_to_zero_crossing(
+                    audio.samples,
+                    new_start - audio.zone_start,
+                    refine_zero_crossing_search_samples(audio.sample_rate),
+                )
             new_end = max(new_start + 1, min(new_end, audio.zone_end))
 
             if new_start == audio.zone_start and new_end == audio.zone_end:
@@ -4246,13 +4458,14 @@ class SamplerProcessors:
             updated += 1
 
             log(
-                "Refined {}: {}-{} -> {}-{} (threshold={})\n".format(
+                "Refined {}: {}-{} -> {}-{} (threshold {}, effective {:.1f} dBFS)\n".format(
                     SamplerProcessors.zone_label(zone, i),
                     audio.zone_start,
                     audio.zone_end,
                     new_start,
                     new_end,
-                    release_threshold,
+                    release_threshold_summary(release_options),
+                    linear_to_db(release_details.get("release_threshold", 0.0)),
                 )
             )
 
@@ -4489,18 +4702,9 @@ class SamplerProcessors:
 
                 if prefix == "release":
                     release_loop_uses_absolute_start = True
-                    release_threshold = parse_number_from_text(
-                        params.get("param_release_threshold", DEFAULT_REFINE_RELEASE_THRESHOLD),
-                        parse_number_from_text(DEFAULT_REFINE_RELEASE_THRESHOLD, 0.0005),
-                    )
-                    next_activity_threshold = parse_number_from_text(
-                        params.get("param_next_activity_threshold", DEFAULT_REFINE_NEXT_ACTIVITY_THRESHOLD),
-                        release_threshold,
-                    )
                     release_region_start = AudioAnalysis.detect_release_region_start(
                         audio.samples,
-                        release_threshold=release_threshold,
-                        next_activity_threshold=next_activity_threshold,
+                        **release_detection_options(params.get)
                     )
                     start_reference = str(params.get("param_release_loop_start_reference", "note-end to end")).strip().lower()
                     sustain_loop_end_rel = None
@@ -6989,6 +7193,8 @@ class SamplerAdvGui:
 
         for key in (
             "param_release_threshold",
+            "param_release_threshold_unit",
+            "param_release_noise_floor_guard",
             "param_release_tail_number",
             "param_release_tail_unit",
             "param_next_activity_threshold",
@@ -6998,6 +7204,7 @@ class SamplerAdvGui:
             "param_shift_stop_number",
             "param_shift_stop_unit",
             "param_shift_stop_tempo",
+            "param_refine_start_zero_crossing",
             "param_diapason_hz",
             "param_pitch_window_start_number",
             "param_pitch_window_start_unit",
@@ -7809,7 +8016,7 @@ class SamplerAdvGui:
         duration_units = ["beat(s)", "bar(s)"]
         self._number_unit_row(grid_frame, grow, "Start every", "param_grid_every_number", "param_grid_every_unit", "1", "bar(s)", duration_units, tooltip="Grid split spacing in tempo mode.")
         grow += 1
-        self._number_unit_row(grid_frame, grow, "End after", "param_grid_end_after_number", "param_grid_end_after_unit", "3", "beat(s)", duration_units, tooltip="Default zone duration in grid mode.")
+        self._number_unit_row(grid_frame, grow, "End after", "param_grid_end_after_number", "param_grid_end_after_unit", "3", "beat(s)", duration_units + ["%"], tooltip="Default zone duration in grid mode. % is relative to the 'Start every' spacing (100% = contiguous zones).")
         zrow += 1
 
         row += 1
@@ -7826,7 +8033,26 @@ class SamplerAdvGui:
         start_end_options.grid(row=prow, column=0, columnspan=3, sticky="ew", padx=0, pady=0)
         start_end_options.columnconfigure(2, weight=1)
         subrow = 0
-        self._param_row(start_end_options, subrow, "Stop when release goes under threshold", "param_release_threshold", DEFAULT_REFINE_RELEASE_THRESHOLD, tooltip="Envelope threshold used to detect the effective end of each zone.")
+        self._number_unit_row(
+            start_end_options,
+            subrow,
+            "Stop when release goes under threshold",
+            "param_release_threshold",
+            "param_release_threshold_unit",
+            DEFAULT_REFINE_RELEASE_THRESHOLD,
+            RELEASE_THRESHOLD_UNIT_LINEAR,
+            RELEASE_THRESHOLD_UNITS,
+            tooltip="Envelope threshold used to detect the effective end of each zone. 'linear' is an absolute level (0.0005 = -66 dBFS). 'dB re peak' is relative to each zone's peak (e.g. 60 = 60 dB below the peak), so loud and soft hits stop at the same relative decay.",
+        )
+        subrow += 1
+        self._bool_param_row(
+            start_end_options,
+            subrow,
+            "Stay above noise floor",
+            "param_release_noise_floor_guard",
+            False,
+            tooltip="Raise the release and next-activity thresholds to at least each zone's measured noise floor +{:g} dB. Prevents noisy recordings from never going 'quiet' and keeping the whole zone.".format(RELEASE_NOISE_FLOOR_MARGIN_DB),
+        )
         subrow += 1
         self._number_unit_row(
             start_end_options,
@@ -7854,6 +8080,15 @@ class SamplerAdvGui:
             DEFAULT_REFINE_SHIFT_START_TEMPO,
             ["samples", "ms", "sec", "%", "beat(s)"],
             tooltip="Offset applied after detection to move the refined start earlier or later."
+        )
+        subrow += 1
+        self._bool_param_row(
+            start_end_options,
+            subrow,
+            "Start at zero crossing",
+            "param_refine_start_zero_crossing",
+            False,
+            tooltip="After detection and shift, move the start onto a zero crossing if it is not already on one. Searches up to {:g} ms earlier first, then later.".format(REFINE_ZERO_CROSSING_SEARCH_MS),
         )
         subrow += 1
         self._number_unit_tempo_row(
@@ -9610,11 +9845,14 @@ class SamplerAdvGui:
             return [(0, len(zone_audio.samples))]
         return [(int(start - zone_audio.zone_start), int(end - zone_audio.zone_start)) for start, end in bounds]
 
+    def current_release_detection_options(self):
+        def get_setting(key, default):
+            var = self.global_vars.get(key)
+            return var.get() if var is not None else default
+        return release_detection_options(get_setting)
+
     def current_refine_preview_params(self, sample_rate, sample_count):
-        release_threshold = parse_number_from_text(
-            self.global_vars.get("param_release_threshold", tk.StringVar(value=DEFAULT_REFINE_RELEASE_THRESHOLD)).get(),
-            parse_number_from_text(DEFAULT_REFINE_RELEASE_THRESHOLD, 0.0005),
-        )
+        release_options = self.current_release_detection_options()
         release_tail_margin = max(
             0,
             AudioAnalysis.parse_number_unit_samples(
@@ -9623,10 +9861,6 @@ class SamplerAdvGui:
                 sample_rate,
                 sample_count,
             ),
-        )
-        next_activity_threshold = parse_number_from_text(
-                        self.global_vars.get("param_next_activity_threshold", tk.StringVar(value=DEFAULT_REFINE_NEXT_ACTIVITY_THRESHOLD)).get(),
-            release_threshold,
         )
         shift_start = AudioAnalysis.parse_number_unit_samples(
             self.global_vars.get("param_shift_start_number", tk.StringVar(value=DEFAULT_REFINE_SHIFT_START_NUMBER)).get(),
@@ -9642,7 +9876,7 @@ class SamplerAdvGui:
             sample_count,
             tempo_bpm=self.global_vars.get("param_shift_stop_tempo", tk.StringVar(value=DEFAULT_REFINE_SHIFT_STOP_TEMPO)).get(),
         )
-        return release_threshold, release_tail_margin, next_activity_threshold, shift_start, shift_stop
+        return release_options, release_tail_margin, shift_start, shift_stop
 
     def current_loop_preview_seed(self, prefix, zone_audio, slice_start, slice_end):
         if self.model is None or self.current_zone_index is None:
@@ -9738,18 +9972,9 @@ class SamplerAdvGui:
         release_loop_uses_absolute_start = False
         if prefix == "release":
             release_loop_uses_absolute_start = True
-            release_threshold = parse_number_from_text(
-                self.global_vars.get("param_release_threshold", tk.StringVar(value=DEFAULT_REFINE_RELEASE_THRESHOLD)).get(),
-                parse_number_from_text(DEFAULT_REFINE_RELEASE_THRESHOLD, 0.0005),
-            )
-            next_activity_threshold = parse_number_from_text(
-                self.global_vars.get("param_next_activity_threshold", tk.StringVar(value=DEFAULT_REFINE_NEXT_ACTIVITY_THRESHOLD)).get(),
-                release_threshold,
-            )
             release_region_start = AudioAnalysis.detect_release_region_start(
                 slice_samples,
-                release_threshold=release_threshold,
-                next_activity_threshold=next_activity_threshold,
+                **self.current_release_detection_options()
             )
             start_reference = str(self.global_vars.get("param_release_loop_start_reference", tk.StringVar(value="note-end to end")).get()).strip().lower()
             sustain_loop_end_rel = None
@@ -10136,24 +10361,21 @@ class SamplerAdvGui:
         return centered_offsets, profiled, start_threshold, stop_threshold
 
     def current_grid_split_markers(self, zone_audio):
-        bpm = parse_number_from_text(self.global_vars.get("param_grid_tempo", tk.StringVar(value="100")).get(), 100.0)
-        every_text = "{} {}".format(
-            self.global_vars.get("param_grid_every_number", tk.StringVar(value="1")).get(),
-            self.global_vars.get("param_grid_every_unit", tk.StringVar(value="bar(s)")).get()
-        )
-        end_after_text = "{} {}".format(
-            self.global_vars.get("param_grid_end_after_number", tk.StringVar(value="3")).get(),
-            self.global_vars.get("param_grid_end_after_unit", tk.StringVar(value="beat(s)")).get()
-        )
+        def var_text(name, default):
+            return self.global_vars.get(name, tk.StringVar(value=default)).get()
 
-        every_beats = duration_text_to_beats(every_text)
-        end_after_beats = duration_text_to_beats(end_after_text)
-        if bpm <= 0 or every_beats <= 0 or end_after_beats <= 0:
+        bpm = parse_number_from_text(var_text("param_grid_tempo", "100"), 100.0)
+        try:
+            step_samples, duration_samples = grid_step_and_duration_samples(
+                zone_audio.sample_rate,
+                bpm,
+                var_text("param_grid_every_number", "1"),
+                var_text("param_grid_every_unit", "bar(s)"),
+                var_text("param_grid_end_after_number", "3"),
+                var_text("param_grid_end_after_unit", "beat(s)"),
+            )
+        except ValueError:
             return []
-
-        samples_per_beat = zone_audio.sample_rate * 60.0 / bpm
-        step_samples = max(1, int(round(every_beats * samples_per_beat)))
-        duration_samples = max(1, int(round(end_after_beats * samples_per_beat)))
 
         markers = []
         pos = 0
@@ -10296,7 +10518,7 @@ class SamplerAdvGui:
 
         if overlay_flags["refine"]:
             refined_slice_bounds = []
-            release_threshold, release_tail_margin, next_activity_threshold, shift_start, shift_stop = self.current_refine_preview_params(
+            release_options, release_tail_margin, shift_start, shift_stop = self.current_refine_preview_params(
                 zone_audio.sample_rate,
                 len(samples),
             )
@@ -10310,22 +10532,26 @@ class SamplerAdvGui:
                         zone_cache_key,
                         int(slice_start),
                         int(slice_end),
-                        round(float(release_threshold), 8),
+                        tuple(sorted(release_options.items())),
                         int(release_tail_margin),
-                        round(float(next_activity_threshold), 8),
                         int(shift_start),
                         int(shift_stop),
                     ),
                     lambda slice_samples=slice_samples: AudioAnalysis.detect_activity_bounds(
                         slice_samples,
-                        release_threshold=release_threshold,
                         tail_margin_samples=release_tail_margin,
-                        next_activity_threshold=next_activity_threshold,
+                        **release_options
                     ),
                 )
                 raw_rel_start = max(0, min(rel_start, len(slice_samples) - 1))
                 raw_rel_end = max(raw_rel_start + 1, min(rel_end, len(slice_samples)))
                 rel_start = max(0, min(raw_rel_start + shift_start, len(slice_samples) - 1))
+                if bool(self.global_vars.get("param_refine_start_zero_crossing", tk.BooleanVar(value=False)).get()):
+                    rel_start = AudioAnalysis.snap_start_to_zero_crossing(
+                        slice_samples,
+                        rel_start,
+                        refine_zero_crossing_search_samples(zone_audio.sample_rate),
+                    )
                 rel_end = max(rel_start + 1, min(raw_rel_end + shift_stop, len(slice_samples)))
                 refined_slice_bounds.append((int(slice_start + rel_start), int(slice_start + rel_end)))
                 raw_abs_start = zone_audio.zone_start + slice_start + raw_rel_start
@@ -10740,7 +10966,7 @@ class SamplerAdvGui:
         elif overlay_flags["split_grid"]:
             info_parts.append("grid: {}".format(len(grid_markers)))
         if overlay_flags["refine"]:
-            info_parts.append("stop thr: {:.4f}".format(parse_number_from_text(self.global_vars.get("param_release_threshold", tk.StringVar(value=DEFAULT_REFINE_RELEASE_THRESHOLD)).get(), 0.0005)))
+            info_parts.append("stop thr: {}".format(release_threshold_summary(self.current_release_detection_options())))
             info_parts.append("next: {:.4f}".format(parse_number_from_text(self.global_vars.get("param_next_activity_threshold", tk.StringVar(value=DEFAULT_REFINE_NEXT_ACTIVITY_THRESHOLD)).get(), 0.0003)))
             shift_start_number = self.global_vars.get("param_shift_start_number", tk.StringVar(value=DEFAULT_REFINE_SHIFT_START_NUMBER)).get()
             shift_start_unit = self.global_vars.get("param_shift_start_unit", tk.StringVar(value=DEFAULT_REFINE_SHIFT_START_UNIT)).get()

@@ -604,6 +604,56 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertEqual(MODULE.duration_text_to_beats("1.5"), 1.5)
         self.assertEqual(MODULE.duration_text_to_beats("2 unknown"), 2.0)
 
+    def test_grid_end_after_percent_is_relative_to_spacing(self):
+        # 120 BPM at 48 kHz: one beat = 24000 samples, one bar = 96000 samples.
+        step, duration = MODULE.grid_step_and_duration_samples(48000, 120.0, "1", "bar(s)", "50", "%")
+        self.assertEqual(step, 96000)
+        self.assertEqual(duration, 48000)
+        step, duration = MODULE.grid_step_and_duration_samples(48000, 120.0, "1", "bar(s)", "3", "beat(s)")
+        self.assertEqual((step, duration), (96000, 72000))
+        with self.assertRaises(ValueError):
+            MODULE.grid_step_and_duration_samples(48000, 120.0, "1", "bar(s)", "0", "%")
+
+    def test_grid_split_with_percent_end_after_gives_contiguous_zones(self):
+        model = self.load_model("test01.adv")
+        MODULE.SamplerProcessors.split_selected_zone_by_grid(
+            model,
+            0,
+            {
+                "param_grid_tempo": "100",
+                "param_grid_every_number": "1",
+                "param_grid_every_unit": "bar(s)",
+                "param_grid_end_after_number": "100",
+                "param_grid_end_after_unit": "%",
+            },
+        )
+        zones = [model.get_zone(i) for i in range(model.zone_count())]
+        self.assertGreater(len(zones), 1)
+        for previous, current in zip(zones[:-1], zones[1:-1]):
+            prev_start = int(float(MODULE.get_value(previous, "SampleStart", "0")))
+            prev_end = int(float(MODULE.get_value(previous, "SampleEnd", "0")))
+            next_start = int(float(MODULE.get_value(current, "SampleStart", "0")))
+            # 100% of the spacing: each zone lasts exactly one grid step.
+            self.assertEqual(prev_end - prev_start, next_start - prev_start)
+
+    def test_scratch_preset_defaults_keep_volume_envelope_loop_off(self):
+        model = MODULE.SamplerAdvModel(MODULE.AdvCodec.load_default_scaffold())
+        MODULE.apply_hardcoded_scratch_preset_defaults(model)
+        self.assertEqual(MODULE.get_manual_value_by_path(model.root, "VolumeAndPan/Envelope/LoopMode"), "0")
+
+    def test_snap_start_to_zero_crossing_prefers_earlier_crossing(self):
+        values = MODULE.np.array([0.5, 0.4, -0.2, -0.6, -0.8, -0.7, 0.3, 0.9])
+        # Index 4 is mid-negative: nearest earlier crossing is between 1 (0.4) and 2 (-0.2) -> 2.
+        self.assertEqual(MODULE.AudioAnalysis.snap_start_to_zero_crossing(values, 4, 10), 2)
+        # Already on a crossing: unchanged.
+        self.assertEqual(MODULE.AudioAnalysis.snap_start_to_zero_crossing(values, 6, 10), 6)
+        # Window of 2 misses the earlier crossing: falls back to the forward one (5 -> 6, 0.3 closer to zero).
+        self.assertEqual(MODULE.AudioAnalysis.snap_start_to_zero_crossing(values, 4, 2), 6)
+        # Window of 1 reaches no crossing either way: unchanged.
+        self.assertEqual(MODULE.AudioAnalysis.snap_start_to_zero_crossing(values, 4, 1), 4)
+        # No crossing at all: unchanged.
+        self.assertEqual(MODULE.AudioAnalysis.snap_start_to_zero_crossing(MODULE.np.ones(8), 3, 10), 3)
+
     def test_grid_split_count_matches_expected(self):
         model = self.load_model("test01.adv")
 
@@ -2019,6 +2069,91 @@ class SamplerAdvProcessorTests(unittest.TestCase):
         self.assertAlmostEqual(freq_hz, 440.0, delta=2.0)
         self.assertEqual(root_key, 69)
         self.assertAlmostEqual(cents, 0.0, delta=5.0)
+
+    @staticmethod
+    def decaying_tone(gain, sr=8000, seconds=2.0, tau=0.1, noise_std=0.0):
+        np = MODULE.np
+        t = np.arange(int(sr * seconds), dtype=np.float64) / sr
+        samples = gain * np.exp(-t / tau) * np.sin(2.0 * np.pi * 200.0 * t)
+        if noise_std > 0.0:
+            samples = samples + np.random.default_rng(0).normal(0.0, noise_std, len(samples))
+        return samples
+
+    def test_release_threshold_relative_to_peak_ends_loud_and_soft_hits_alike(self):
+        loud = self.decaying_tone(1.0)
+        soft = self.decaying_tone(0.1)
+        bounds = MODULE.AudioAnalysis.detect_activity_bounds
+
+        _s, loud_abs = bounds(loud, release_threshold=0.001, quiet_hold_samples=200)
+        _s, soft_abs = bounds(soft, release_threshold=0.001, quiet_hold_samples=200)
+        self.assertGreater(loud_abs - soft_abs, 1000)  # absolute: the loud hit keeps a much longer tail
+
+        _s, loud_rel = bounds(loud, release_threshold_db_re_peak=40, quiet_hold_samples=200)
+        _s, soft_rel = bounds(soft, release_threshold_db_re_peak=40, quiet_hold_samples=200)
+        self.assertLess(abs(loud_rel - soft_rel), 40)
+
+    def test_noise_floor_guard_stops_noisy_tail_from_keeping_whole_zone(self):
+        noisy = self.decaying_tone(0.5, noise_std=0.002)
+        bounds = MODULE.AudioAnalysis.detect_activity_bounds
+
+        _s, end_plain = bounds(noisy, release_threshold=0.001, quiet_hold_samples=200)
+        self.assertGreater(end_plain, int(0.95 * len(noisy)))
+
+        details = {}
+        _s, end_guarded = bounds(noisy, release_threshold=0.001, quiet_hold_samples=200, noise_floor_margin_db=6.0, details=details)
+        self.assertLess(end_guarded, int(0.5 * len(noisy)))
+        self.assertGreater(details["release_threshold"], 0.001)
+        self.assertGreater(details["next_activity_threshold"], details["noise_floor"])
+
+    def test_onset_start_does_not_wait_for_slow_attack(self):
+        np = MODULE.np
+        sr = 8000
+        silence = np.zeros(int(0.2 * sr))
+        t = np.arange(int(1.0 * sr)) / sr
+        swell = np.clip(t / 0.3, 0.0, 1.0) * np.sin(2.0 * np.pi * 200.0 * t)  # 300 ms fade-in
+        samples = np.concatenate([silence, swell])
+
+        start, _end = MODULE.AudioAnalysis.detect_activity_bounds(samples, release_threshold=0.0005)
+        onset = len(silence)
+        self.assertGreaterEqual(start, onset)
+        self.assertLess(start - onset, int(0.01 * sr))  # within 10 ms of the real onset
+
+    def test_onset_start_keeps_attack_at_first_sample(self):
+        np = MODULE.np
+        sr = 48000
+        t = np.arange(int(1.0 * sr)) / sr
+        # Sharp transient right at sample 0 over a much quieter body, like a chime with a click.
+        samples = 0.05 * np.exp(-t / 0.3) * np.sin(2.0 * np.pi * 800.0 * t)
+        samples[:20] += np.hanning(40)[20:] * 0.9
+
+        start, _end = MODULE.AudioAnalysis.detect_activity_bounds(samples, release_threshold=0.0005)
+        self.assertLessEqual(start, int(np.argmax(np.abs(samples))))
+
+    def test_onset_start_ignores_noise_before_attack(self):
+        np = MODULE.np
+        sr = 8000
+        rng = np.random.default_rng(1)
+        noise = rng.normal(0.0, 0.003, int(0.3 * sr))
+        hit = self.decaying_tone(0.8, sr=sr, seconds=1.0) + rng.normal(0.0, 0.003, sr)
+        samples = np.concatenate([noise, hit])
+
+        start, _end = MODULE.AudioAnalysis.detect_activity_bounds(samples, release_threshold=0.0005)
+        self.assertGreater(start, len(noise) - int(0.005 * sr))
+        self.assertLess(start, len(noise) + int(0.005 * sr))
+
+    def test_release_detection_options_reads_unit_and_guard(self):
+        options = MODULE.release_detection_options({}.get)
+        self.assertIsNone(options["release_threshold_db_re_peak"])
+        self.assertIsNone(options["noise_floor_margin_db"])
+        self.assertAlmostEqual(options["release_threshold"], 0.0005)
+
+        options = MODULE.release_detection_options({
+            "param_release_threshold": "-60",
+            "param_release_threshold_unit": "dB re peak",
+            "param_release_noise_floor_guard": True,
+        }.get)
+        self.assertEqual(options["release_threshold_db_re_peak"], 60.0)
+        self.assertEqual(options["noise_floor_margin_db"], MODULE.RELEASE_NOISE_FLOOR_MARGIN_DB)
 
     def test_estimate_loop_detune_info_uses_loop_length_for_short_loops(self):
         sr = 48000
